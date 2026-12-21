@@ -68,6 +68,24 @@ let package = Package(
                 .linkedLibrary("c++"),
             ]
         ),
+        .testTarget(
+            name: "MoneroKitTests",
+            dependencies: [
+                "MoneroKit",
+                .product(name: "GRDB", package: "GRDB.swift"),
+                .product(name: "HdWalletKit", package: "HdWalletKit.Swift"),
+                .product(name: "HsToolKit", package: "HsToolKit.Swift"),
+            ]
+        ),
+        .testTarget(
+            name: "ZanoKitTests",
+            dependencies: [
+                "ZanoKit",
+                .product(name: "GRDB", package: "GRDB.swift"),
+                .product(name: "HdWalletKit", package: "HdWalletKit.Swift"),
+                .product(name: "HsToolKit", package: "HsToolKit.Swift"),
+            ]
+        ),
         .binaryTarget(
             name: "MoneroBinary",
             url: "https://github.com/horizontalsystems/MoneroKit.Swift/releases/download/frameworks-4/MoneroZano.xcframework.zip",
