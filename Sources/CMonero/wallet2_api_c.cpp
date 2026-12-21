@@ -13,6 +13,9 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see MONERO_lastException().
 
 #include <inttypes.h>
 #include "wallet2_api_c.h"
@@ -169,7 +172,7 @@ void MONERO_PendingTransaction_signMultisigTx(void* pendingTx_ptr) {
     DEBUG_START()
     Monero::PendingTransaction *pendingTx = reinterpret_cast<Monero::PendingTransaction*>(pendingTx_ptr);
     return pendingTx->signMultisigTx();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 const char* MONERO_PendingTransaction_signersKeys(void* pendingTx_ptr, const char* separator) {
     DEBUG_START()
@@ -448,13 +451,13 @@ void MONERO_TransactionHistory_refresh(void* txHistory_ptr) {
     DEBUG_START()
     Monero::TransactionHistory *txHistory = reinterpret_cast<Monero::TransactionHistory*>(txHistory_ptr);
     return txHistory->refresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 void MONERO_TransactionHistory_setTxNote(void* txHistory_ptr, const char* txid, const char* note) {
     DEBUG_START()
     Monero::TransactionHistory *txHistory = reinterpret_cast<Monero::TransactionHistory*>(txHistory_ptr);
     return txHistory->setTxNote(std::string(txid), std::string(note));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 // AddressBokRow
@@ -551,7 +554,7 @@ void MONERO_AddressBook_refresh(void* addressBook_ptr) {
     DEBUG_START()
     Monero::AddressBook *addressBook = reinterpret_cast<Monero::AddressBook*>(addressBook_ptr);
     return addressBook->refresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual std::string errorString() const = 0;
 const char* MONERO_AddressBook_errorString(void* addressBook_ptr) {
@@ -789,35 +792,35 @@ void MONERO_Coins_refresh(void* coins_ptr) {
     DEBUG_START()
     Monero::Coins *coins = reinterpret_cast<Monero::Coins*>(coins_ptr);
     return coins->refresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void setFrozen(std::string public_key) = 0;
 void MONERO_Coins_setFrozenByPublicKey(void* coins_ptr, const char* public_key) {
     DEBUG_START()
     Monero::Coins *coins = reinterpret_cast<Monero::Coins*>(coins_ptr);
     return coins->setFrozen(std::string(public_key));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void setFrozen(int index) = 0;
 void MONERO_Coins_setFrozen(void* coins_ptr, int index) {
     DEBUG_START()
     Monero::Coins *coins = reinterpret_cast<Monero::Coins*>(coins_ptr);
     return coins->setFrozen(index);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void thaw(int index) = 0;
 void MONERO_Coins_thaw(void* coins_ptr, int index) {
     DEBUG_START()
     Monero::Coins *coins = reinterpret_cast<Monero::Coins*>(coins_ptr);
     return coins->thaw(index);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void thaw(std::string public_key) = 0;
 void MONERO_Coins_thawByPublicKey(void* coins_ptr, const char* public_key) {
     DEBUG_START()
     Monero::Coins *coins = reinterpret_cast<Monero::Coins*>(coins_ptr);
     return coins->thaw(std::string(public_key));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual bool isTransferUnlocked(uint64_t unlockTime, uint64_t blockHeight) = 0;
 bool MONERO_Coins_isTransferUnlocked(void* coins_ptr, uint64_t unlockTime, uint64_t blockHeight) {
@@ -831,7 +834,7 @@ void MONERO_Coins_setDescription(void* coins_ptr, const char* public_key, const 
     DEBUG_START()
     Monero::Coins *coins = reinterpret_cast<Monero::Coins*>(coins_ptr);
     return coins->setDescription(std::string(public_key), std::string(description));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 // SubaddressRow
@@ -896,21 +899,21 @@ void MONERO_Subaddress_addRow(void* subaddress_ptr, uint32_t accountIndex, const
     DEBUG_START()
     Monero::Subaddress *subaddress = reinterpret_cast<Monero::Subaddress*>(subaddress_ptr);
     return subaddress->addRow(accountIndex, std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void setLabel(uint32_t accountIndex, uint32_t addressIndex, const std::string &label) = 0;
 void MONERO_Subaddress_setLabel(void* subaddress_ptr, uint32_t accountIndex, uint32_t addressIndex, const char* label) {
     DEBUG_START()
     Monero::Subaddress *subaddress = reinterpret_cast<Monero::Subaddress*>(subaddress_ptr);
     return subaddress->setLabel(accountIndex, addressIndex, std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void refresh(uint32_t accountIndex) = 0;
 void MONERO_Subaddress_refresh(void* subaddress_ptr, uint32_t accountIndex) {
     DEBUG_START()
     Monero::Subaddress *subaddress = reinterpret_cast<Monero::Subaddress*>(subaddress_ptr);
     return subaddress->refresh(accountIndex);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 // SubaddressAccountRow
@@ -999,21 +1002,21 @@ void MONERO_SubaddressAccount_addRow(void* subaddressAccount_ptr, const char* la
     DEBUG_START()
     Monero::SubaddressAccount *subaddress = reinterpret_cast<Monero::SubaddressAccount*>(subaddressAccount_ptr);
     return subaddress->addRow(std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void setLabel(uint32_t accountIndex, const std::string &label) = 0;
 void MONERO_SubaddressAccount_setLabel(void* subaddressAccount_ptr, uint32_t accountIndex, const char* label) {
     DEBUG_START()
     Monero::SubaddressAccount *subaddress = reinterpret_cast<Monero::SubaddressAccount*>(subaddressAccount_ptr);
     return subaddress->setLabel(accountIndex, std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void refresh() = 0;
 void MONERO_SubaddressAccount_refresh(void* subaddressAccount_ptr) {
     DEBUG_START()
     Monero::SubaddressAccount *subaddress = reinterpret_cast<Monero::SubaddressAccount*>(subaddressAccount_ptr);
     return subaddress->refresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 // MultisigState
@@ -1071,7 +1074,7 @@ void MONERO_Wallet_delete(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     delete wallet;
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 const char* MONERO_Wallet_seed(void* wallet_ptr, const char* seed_offset) {
@@ -1100,7 +1103,7 @@ void MONERO_Wallet_setSeedLanguage(void* wallet_ptr, const char* arg) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setSeedLanguage(std::string(arg));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 int MONERO_Wallet_status(void* wallet_ptr) {
@@ -1256,7 +1259,7 @@ void MONERO_Wallet_stop(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->stop();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 bool MONERO_Wallet_store(void* wallet_ptr, const char* path) {
@@ -1304,7 +1307,7 @@ void MONERO_Wallet_setRefreshFromBlockHeight(void* wallet_ptr, uint64_t refresh_
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setRefreshFromBlockHeight(refresh_from_block_height);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 uint64_t MONERO_Wallet_getRefreshFromBlockHeight(void* wallet_ptr) {
@@ -1318,19 +1321,19 @@ void MONERO_Wallet_setRecoveringFromSeed(void* wallet_ptr, bool recoveringFromSe
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setRecoveringFromSeed(recoveringFromSeed);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 void MONERO_Wallet_setRecoveringFromDevice(void* wallet_ptr, bool recoveringFromDevice) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setRecoveringFromDevice(recoveringFromDevice);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 void MONERO_Wallet_setSubaddressLookahead(void* wallet_ptr, uint32_t major, uint32_t minor) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setSubaddressLookahead(major, minor);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 bool MONERO_Wallet_connectToDaemon(void* wallet_ptr) {
@@ -1349,7 +1352,7 @@ void MONERO_Wallet_setTrustedDaemon(void* wallet_ptr, bool arg) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setTrustedDaemon(arg);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 bool MONERO_Wallet_trustedDaemon(void* wallet_ptr) {
     DEBUG_START()
@@ -1547,7 +1550,7 @@ void MONERO_Wallet_init3(void* wallet_ptr, const char* argv0, const char* defaul
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->init(argv0, default_log_base_name, log_path, console);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 const char* MONERO_Wallet_getPolyseed(void* wallet_ptr, const char* passphrase) {
     DEBUG_START()
@@ -1582,13 +1585,13 @@ void MONERO_Wallet_startRefresh(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->startRefresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 void MONERO_Wallet_pauseRefresh(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->pauseRefresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 bool MONERO_Wallet_refresh(void* wallet_ptr) {
     DEBUG_START()
@@ -1600,7 +1603,7 @@ void MONERO_Wallet_refreshAsync(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->refreshAsync();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 bool MONERO_Wallet_rescanBlockchain(void* wallet_ptr) {
     DEBUG_START()
@@ -1612,13 +1615,13 @@ void MONERO_Wallet_rescanBlockchainAsync(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->rescanBlockchainAsync();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 void MONERO_Wallet_setAutoRefreshInterval(void* wallet_ptr, int millis) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setAutoRefreshInterval(millis);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 int MONERO_Wallet_autoRefreshInterval(void* wallet_ptr) {
     DEBUG_START()
@@ -1630,7 +1633,7 @@ void MONERO_Wallet_addSubaddressAccount(void* wallet_ptr, const char* label) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->addSubaddressAccount(std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 size_t MONERO_Wallet_numSubaddressAccounts(void* wallet_ptr) {
     DEBUG_START()
@@ -1648,7 +1651,7 @@ void MONERO_Wallet_addSubaddress(void* wallet_ptr, uint32_t accountIndex, const 
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->addSubaddress(accountIndex, std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 const char* MONERO_Wallet_getSubaddressLabel(void* wallet_ptr, uint32_t accountIndex, uint32_t addressIndex) {
     DEBUG_START()
@@ -1665,7 +1668,7 @@ void MONERO_Wallet_setSubaddressLabel(void* wallet_ptr, uint32_t accountIndex, u
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setSubaddressLabel(accountIndex, addressIndex, std::string(label));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 void* MONERO_Wallet_multisig(void* wallet_ptr) {
@@ -1798,6 +1801,14 @@ void* MONERO_Wallet_createTransaction(void* wallet_ptr, const char* dst_addr, co
                                      PendingTransaction_Priority_fromInt(pendingTransactionPriority),
                                      subaddr_account, subaddr_indices, preferred_inputs);
     DEBUG_END()
+}
+
+void MONERO_Wallet_disposeTransaction(void* wallet_ptr, void* pendingTx_ptr) {
+    DEBUG_START()
+    Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
+    Monero::PendingTransaction *pendingTx = reinterpret_cast<Monero::PendingTransaction*>(pendingTx_ptr);
+    wallet->disposeTransaction(pendingTx);
+    DEBUG_END_VOID()
 }
 
 uint64_t MONERO_Wallet_estimateTransactionFee(void* wallet_ptr, const char* dst_addr_list, const char* dst_addr_list_separator, const char* amount_list, const char* amount_list_separator, int priority) {
@@ -2011,7 +2022,7 @@ void MONERO_Wallet_setDefaultMixin(void* wallet_ptr, uint32_t arg) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setDefaultMixin(arg);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual bool setCacheAttribute(const std::string &key, const std::string &val) = 0;
 bool MONERO_Wallet_setCacheAttribute(void* wallet_ptr, const char* key, const char* val) {
@@ -2091,7 +2102,7 @@ void MONERO_Wallet_setOffline(void* wallet_ptr, bool offline) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->setOffline(offline);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual bool isOffline() const = 0;
 bool MONERO_Wallet_isOffline(void* wallet_ptr) {
@@ -2105,21 +2116,21 @@ void MONERO_Wallet_segregatePreForkOutputs(void* wallet_ptr, bool segregate) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->segregatePreForkOutputs(segregate);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void segregationHeight(uint64_t height) = 0;
 void MONERO_Wallet_segregationHeight(void* wallet_ptr, uint64_t height) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->segregationHeight(height);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual void keyReuseMitigation2(bool mitigation) = 0;
 void MONERO_Wallet_keyReuseMitigation2(void* wallet_ptr, bool mitigation) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
     return wallet->keyReuseMitigation2(mitigation);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //     virtual bool lightWalletLogin(bool &isNewWallet) const = 0;
 //     virtual bool lightWalletImportWalletRequest(std::string &payment_id, uint64_t &fee, bool &new_request, bool &request_fulfilled, std::string &payment_address, std::string &status) = 0;
@@ -2236,19 +2247,19 @@ bool MONERO_Wallet_getWaitsForDeviceReceive() {
 void MONERO_Wallet_setDeviceReceivedData(unsigned char* data, size_t len) {
     DEBUG_START()
     Monero::Wallet::setDeviceReceivedData(data, len);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 void MONERO_Wallet_setDeviceSendData(unsigned char* data, size_t len) {
     DEBUG_START()
     Monero::Wallet::setDeviceSendData(data, len);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 void MONERO_Wallet_setLedgerCallback(void (*sendToLedgerDevice)(unsigned char *command, unsigned int cmd_len)) {
     DEBUG_START()
     Monero::Wallet::setLedgerCallback(sendToLedgerDevice);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 void* MONERO_WalletManager_createWallet(void* wm_ptr, const char* path, const char* password, const char* language, int networkType) {
@@ -2421,7 +2432,7 @@ void MONERO_WalletManager_setDaemonAddress(void* wm_ptr, const char* address) {
     DEBUG_START()
     Monero::WalletManager *wm = reinterpret_cast<Monero::WalletManager*>(wm_ptr);
     return wm->setDaemonAddress(std::string(address));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 bool MONERO_WalletManager_setProxy(void* wm_ptr, const char* address) {
@@ -2513,13 +2524,13 @@ void* MONERO_WalletManagerFactory_getWalletManager() {
 void MONERO_WalletManagerFactory_setLogLevel(int level) {
     DEBUG_START()
     return Monero::WalletManagerFactory::setLogLevel(level);
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 void MONERO_WalletManagerFactory_setLogCategories(const char* categories) {
     DEBUG_START()
     return Monero::WalletManagerFactory::setLogCategories(std::string(categories));
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 // DEBUG functions
@@ -2660,7 +2671,7 @@ void MONERO_cw_WalletListener_resetNeedToRefresh(void* cw_walletListener_ptr) {
     DEBUG_START()
     MONERO_cw_WalletListener *listener = reinterpret_cast<MONERO_cw_WalletListener*>(cw_walletListener_ptr);
     listener->cw_resetNeedToRefresh();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 
 bool MONERO_cw_WalletListener_isNeedToRefresh(void* cw_walletListener_ptr) {
@@ -2681,7 +2692,7 @@ void MONERO_cw_WalletListener_resetIsNewTransactionExist(void* cw_walletListener
     DEBUG_START()
     MONERO_cw_WalletListener *listener = reinterpret_cast<MONERO_cw_WalletListener*>(cw_walletListener_ptr);
     listener->cw_resetIsNewTransactionExist();
-    DEBUG_END()
+    DEBUG_END_VOID()
 };
 
 uint64_t MONERO_cw_WalletListener_height(void* cw_walletListener_ptr) {
@@ -2702,8 +2713,30 @@ const char* MONERO_checksum_wallet2_api_c_exp() {
 }
 // i hate windows
 
+const char* MONERO_lastException() {
+    return monero_getLastException();
+}
+
+void MONERO_clearLastException() {
+    monero_clearLastException();
+}
+
 void MONERO_free(void* ptr) {
-    free(ptr);
+    // Every string this bridge returns is allocated with new char[]; releasing it with free()
+    // is an allocator mismatch.
+    if (ptr == nullptr) {
+        return;
+    }
+
+    // Wiped first: the strings can hold seeds, keys and wallet paths. Through a volatile
+    // pointer, so that the compiler cannot drop the writes before the delete.
+    char* buffer = static_cast<char*>(ptr);
+    volatile char* wipe = buffer;
+    for (size_t i = 0, length = strlen(buffer); i < length; i++) {
+        wipe[i] = 0;
+    }
+
+    delete[] buffer;
 }
 
 // Defined in monero's generated src/version.cpp, linked in via libversion.a. Declared here

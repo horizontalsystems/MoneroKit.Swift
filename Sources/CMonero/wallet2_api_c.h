@@ -13,6 +13,9 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see MONERO_lastException().
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -729,6 +732,8 @@ extern ADDAPI void* MONERO_Wallet_createTransaction(void* wallet_ptr, const char
                                                     int pendingTransactionPriority,
                                                     uint32_t subaddr_account,
                                                     const char* preferredInputs, const char* separator);
+// Destroys a transaction returned by MONERO_Wallet_createTransaction.
+extern ADDAPI void MONERO_Wallet_disposeTransaction(void* wallet_ptr, void* pendingTx_ptr);
 //     virtual PendingTransaction * createSweepUnmixableTransaction() = 0;
 //     virtual UnsignedTransaction * loadUnsignedTx(const std::string &unsigned_filename) = 0;
 extern ADDAPI void* MONERO_Wallet_loadUnsignedTx(void* wallet_ptr, const char* unsigned_filename);
@@ -1044,6 +1049,13 @@ extern ADDAPI bool MONERO_cw_WalletListener_isNeedToRefresh(void* cw_walletListe
 extern ADDAPI bool MONERO_cw_WalletListener_isNewTransactionExist(void* cw_walletListener_ptr);
 extern ADDAPI void MONERO_cw_WalletListener_resetIsNewTransactionExist(void* cw_walletListener_ptr);
 extern ADDAPI uint64_t MONERO_cw_WalletListener_height(void* cw_walletListener_ptr);
+
+// The message of the exception caught by the last call of a function of this API on the current
+// thread, or NULL when that call did not throw. Valid until the next call on the same thread, and
+// owned by the library: it must not be passed to MONERO_free.
+extern ADDAPI const char* MONERO_lastException();
+// Wipes the message of the last exception on the current thread.
+extern ADDAPI void MONERO_clearLastException();
 
 extern ADDAPI void MONERO_free(void* ptr);
 

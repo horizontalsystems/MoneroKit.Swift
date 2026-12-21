@@ -13,8 +13,35 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see ZANO_lastException().
 
 #include "helpers.hpp"
+#include <cstring>
+
+// A fixed buffer rather than std::string: recording an exception must not allocate, because the
+// exception may be std::bad_alloc.
+static thread_local char last_exception[1024];
+static thread_local bool has_last_exception = false;
+
+// The message can contain seed words or file paths, so it is wiped, not only marked as read.
+void zano_clearLastException() noexcept {
+    if (has_last_exception) {
+        memset(last_exception, 0, sizeof(last_exception));
+        has_last_exception = false;
+    }
+}
+
+void zano_setLastException(const char* message) noexcept {
+    strncpy(last_exception, message != nullptr ? message : "", sizeof(last_exception) - 1);
+    last_exception[sizeof(last_exception) - 1] = '\0';
+    has_last_exception = true;
+}
+
+const char* zano_getLastException() noexcept {
+    return has_last_exception ? last_exception : nullptr;
+}
 
 #ifdef __ANDROID__
 #include <unistd.h>

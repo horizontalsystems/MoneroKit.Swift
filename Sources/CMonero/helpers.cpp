@@ -13,6 +13,9 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see MONERO_lastException().
 
 #include <inttypes.h>
 #include <unistd.h>
@@ -28,14 +31,45 @@
 #include <thread>
 #include <iostream>
 #include <stdexcept>
+#include <cstring>
+#include <new>
+
+// A fixed buffer rather than std::string: recording an exception must not allocate, because the
+// exception may be std::bad_alloc.
+static thread_local char last_exception[1024];
+static thread_local bool has_last_exception = false;
+
+// The message can contain seed words or file paths, so it is wiped, not only marked as read.
+void monero_clearLastException() noexcept {
+    if (has_last_exception) {
+        memset(last_exception, 0, sizeof(last_exception));
+        has_last_exception = false;
+    }
+}
+
+void monero_setLastException(const char* message) noexcept {
+    strncpy(last_exception, message != nullptr ? message : "", sizeof(last_exception) - 1);
+    last_exception[sizeof(last_exception) - 1] = '\0';
+    has_last_exception = true;
+}
+
+const char* monero_getLastException() noexcept {
+    return has_last_exception ? last_exception : nullptr;
+}
 
 __attribute__((constructor))
 void library_init() {}
 
+// Callers release every returned string with MONERO_free (delete[]), so a string literal must not
+// be returned.
+static const char* emptyString() {
+    return new char[1]();
+}
+
 const char* vectorToString(const std::vector<std::string>& vec, const std::string separator) {
     // Check if the vector is empty
     if (vec.empty()) {
-        return "";
+        return emptyString();
     }
 
     // Concatenate all strings in the vector
@@ -66,7 +100,8 @@ const char* vectorToString(const std::vector<uint32_t>& vec, const std::string s
     }
 
     // Allocate memory for the result string
-    char* result = static_cast<char*>(malloc(size + 1));
+    // new char[] like every other returned string: MONERO_free releases with delete[].
+    char* result = new (std::nothrow) char[size + 1];
     if (result == nullptr) {
         // Handle memory allocation failure
         return nullptr;
@@ -101,7 +136,8 @@ const char* vectorToString(const std::vector<uint64_t>& vec, const std::string s
     }
 
     // Allocate memory for the result string
-    char* result = static_cast<char*>(malloc(size + 1));
+    // new char[] like every other returned string: MONERO_free releases with delete[].
+    char* result = new (std::nothrow) char[size + 1];
     if (result == nullptr) {
         // Handle memory allocation failure
         return nullptr;
@@ -126,7 +162,7 @@ const char* vectorToString(const std::vector<uint64_t>& vec, const std::string s
 const char* vectorToString(const std::vector<std::set<uint32_t> >& vec, const std::string separator) {
     // Check if the vector is empty
     if (vec.empty()) {
-        return "";
+        return emptyString();
     }
 
     // Use a stringstream to concatenate sets with commas and individual elements with spaces
@@ -158,7 +194,7 @@ const char* vectorToString(const std::vector<std::set<uint32_t> >& vec, const st
 const char* vectorToString(const std::set<uint32_t>& intSet, const std::string separator) {
     // Check if the set is empty
     if (intSet.empty()) {
-        return "";
+        return emptyString();
     }
 
     // Use a stringstream to concatenate elements with commas

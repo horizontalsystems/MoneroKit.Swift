@@ -13,6 +13,9 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see ZANO_lastException().
 
 #include <inttypes.h>
 #include "wallet2_api_c.h"
@@ -35,7 +38,7 @@ extern "C"
 void ZANO_PlainWallet_deinit() {
     DEBUG_START()
     plain_wallet::deinit();
-    DEBUG_END()
+    DEBUG_END_VOID()
 }
 //   std::string init(const std::string& address, const std::string& working_dir, int log_level);
 const char* ZANO_PlainWallet_init(const char* address, const char* working_dir, int log_level) {
@@ -324,10 +327,30 @@ uint64_t ZANO_PlainWallet_getCurrentTxFee(uint64_t priority) {
 }
 // }
 
+const char* ZANO_lastException() {
+    return zano_getLastException();
+}
+
+void ZANO_clearLastException() {
+    zano_clearLastException();
+}
+
 void ZANO_free(void* ptr) {
-    // Every buffer this bridge returns is allocated with new char[]; releasing it with free()
-    // is an allocator mismatch (UB, aborts under ASan/hardened allocators).
-    delete[] static_cast<char*>(ptr);
+    // Every string this bridge returns is allocated with new char[]; releasing it with free()
+    // is an allocator mismatch.
+    if (ptr == nullptr) {
+        return;
+    }
+
+    // Wiped first: the strings can hold seeds, keys and wallet paths. Through a volatile
+    // pointer, so that the compiler cannot drop the writes before the delete.
+    char* buffer = static_cast<char*>(ptr);
+    volatile char* wipe = buffer;
+    for (size_t i = 0, length = strlen(buffer); i < length; i++) {
+        wipe[i] = 0;
+    }
+
+    delete[] buffer;
 }
 
 const char* ZANO_checksum_wallet2_api_c_h() {

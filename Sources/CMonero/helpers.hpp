@@ -13,29 +13,45 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see MONERO_lastException().
 
 #include <vector>
 #include <string>
 #include <set>
 #include <sstream>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 
 // Debug macros
+//
+// An exception must not leave a C function and must not terminate the app, so it is recorded for
+// the calling thread and the function returns its zero value. That value often looks valid
+// (status 0 is OK, balance 0 is an empty wallet): callers must check MONERO_lastException()
+// right after the call, on the same thread.
 #define DEBUG_START()                                                             \
+    monero_clearLastException();                                                  \
     try {
 
-#define DEBUG_END()                                                               \
+#define DEBUG_CATCH()                                                             \
     } catch (const std::exception &e) {                                           \
-        std::cerr << "Exception caught in function: " << __FUNCTION__             \
-                  << " at " << __FILE__ << ":" << __LINE__ << std::endl           \
-                  << "Message: " << e.what() << std::endl;                        \
-        std::abort();                                                                    \
+        monero_setLastException(e.what());                                        \
     } catch (...) {                                                               \
-        std::cerr << "Unknown exception caught in function: " << __FUNCTION__     \
-                  << " at " << __FILE__ << ":" << __LINE__ << std::endl;          \
-        std::abort();                                                                    \
+        monero_setLastException("Unknown exception");                             \
     }
+
+#define DEBUG_END()                                                               \
+    DEBUG_CATCH()                                                                 \
+    return {};
+
+#define DEBUG_END_VOID()                                                          \
+    DEBUG_CATCH()
+
+void monero_clearLastException() noexcept;
+void monero_setLastException(const char* message) noexcept;
+const char* monero_getLastException() noexcept;
 
 
 const char* vectorToString(const std::vector<std::string>& vec, const std::string separator);

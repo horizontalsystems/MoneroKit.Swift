@@ -13,6 +13,9 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with this library. If not, see <https://www.gnu.org/licenses/>.
+//
+// Modified by Horizontal Systems (2026): exceptions are recorded instead of aborting the process,
+// see ZANO_lastException().
 
 /*
 #include <android/log.h>
@@ -72,6 +75,13 @@ extern ADDAPI bool ZANO_PlainWallet_isWalletExist(const char* path);
 extern ADDAPI const char* ZANO_PlainWallet_getWalletInfo(int64_t h);
 extern ADDAPI const char* ZANO_PlainWallet_resetWalletPassword(int64_t h, const char* password);
 extern ADDAPI uint64_t ZANO_PlainWallet_getCurrentTxFee(uint64_t priority);
+
+// The message of the exception caught by the last call of a function of this API on the current
+// thread, or NULL when that call did not throw. Valid until the next call on the same thread, and
+// owned by the library: it must not be passed to ZANO_free.
+extern ADDAPI const char* ZANO_lastException();
+// Wipes the message of the last exception on the current thread.
+extern ADDAPI void ZANO_clearLastException();
 
 extern ADDAPI void ZANO_free(void* ptr);
 
