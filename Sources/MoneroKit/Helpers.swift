@@ -15,8 +15,26 @@ func stringFromCString(_ cString: UnsafePointer<Int8>!) -> String? {
     return swiftString
 }
 
+/// True when no word has a letter or a digit (`isAlphabetic` or a numeric type): whitespace,
+/// control, format and combining characters, variation selectors, Braille blank and the Hangul
+/// fillers. Such a seed is a cleared one; any other list derives a wallet, as it always did.
+func isBlankSeed(_ words: [String]) -> Bool {
+    words.allSatisfy { word in
+        !word.unicodeScalars.contains { scalar in
+            !hangulFillers.contains(scalar.value) && (scalar.properties.isAlphabetic || scalar.properties.numericType != nil)
+        }
+    }
+}
+
+/// Category Lo, so alphabetic, but they show nothing.
+private let hangulFillers: Set<UInt32> = [0x115F, 0x1160, 0x3164, 0xFFA0]
+
 func legacySeedFromBip39(mnemonic: [String], passphrase: String = "") throws -> String {
-    guard let seed = Mnemonic.seed(mnemonic: mnemonic, prefix: saltPrefix, passphrase: passphrase) else {
+    // Mnemonic.seed accepts any list, and a blank one (no words, or only whitespace and
+    // invisible characters) gives a wallet anyone can derive. The words are not checked against
+    // the BIP39 word lists or checksum: wallets imported from a backup file are not validated
+    // by the app, and must keep deriving the wallet they always did.
+    guard !isBlankSeed(mnemonic), let seed = Mnemonic.seed(mnemonic: mnemonic, prefix: saltPrefix, passphrase: passphrase) else {
         throw MoneroKitError.invalidSeed
     }
 
@@ -24,16 +42,15 @@ func legacySeedFromBip39(mnemonic: [String], passphrase: String = "") throws -> 
     let secp256kPrivateKey = try hdWallet.privateKey(account: 0, index: 0, chain: .external).raw
     let spendKey = Data(reduceECKey(secp256kPrivateKey.bytes))
 
-    guard let legacySeed = legacySeedFromKey(key: spendKey.hs.hex) else {
+    guard let legacySeed = try legacySeedFromKey(key: spendKey.hs.hex) else {
         throw MoneroKitError.invalidSeed
     }
 
     return legacySeed
 }
 
-func legacySeedFromKey(key: String) -> String? {
-    let wordsCString = MONERO_Wallet_bytesToWords(key)
-    return stringFromCString(wordsCString)
+func legacySeedFromKey(key: String) throws -> String? {
+    try nativeString { MONERO_Wallet_bytesToWords(key) }
 }
 
 func reduceECKey(_ buffer: [UInt8]) -> [UInt8] {

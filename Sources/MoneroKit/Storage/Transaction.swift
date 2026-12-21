@@ -27,9 +27,9 @@ class Transaction: Record {
         uid = UUID().uuidString
         self.hash = hash
         self.type = type
-        self.blockHeight = blockHeight
+        self.blockHeight = blockHeight.clampedForStorage
         self.amount = amount
-        self.fee = fee
+        self.fee = fee.clampedForStorage
         self.isPending = isPending
         self.isFailed = isFailed
         self.timestamp = timestamp
@@ -64,18 +64,21 @@ class Transaction: Record {
     }
 
     required init(row: Row) throws {
-        uid = row[Columns.uid]
-        hash = row[Columns.hash]
-        type = row[Columns.type]
-        blockHeight = row[Columns.blockHeight]
-        amount = row[Columns.amount]
-        fee = row[Columns.fee]
-        isPending = row[Columns.isPending]
-        isFailed = row[Columns.isFailed]
-        timestamp = row[Columns.timestamp]
-        note = row[Columns.note]
-        recipientAddress = row[Columns.recipientAddress]
-        accountIndex = row[Columns.accountIndex]
+        uid = try row.string(Columns.uid)
+        hash = try row.string(Columns.hash)
+        guard let type = try TransactionType(rawValue: row.int(Columns.type)) else {
+            throw RowValueError(column: Columns.type.name)
+        }
+        self.type = type
+        blockHeight = try row.uint64(Columns.blockHeight)
+        amount = try row.int64(Columns.amount)
+        fee = try row.uint64(Columns.fee)
+        isPending = try row.bool(Columns.isPending)
+        isFailed = try row.bool(Columns.isFailed)
+        timestamp = try row.int(Columns.timestamp)
+        note = try row.optionalString(Columns.note)
+        recipientAddress = try row.optionalString(Columns.recipientAddress)
+        accountIndex = try row.int(Columns.accountIndex)
 
         try super.init(row: row)
     }

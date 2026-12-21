@@ -25,9 +25,9 @@ class PrivateTxData: Record {
     }
 
     required init(row: Row) throws {
-        txHash = row[Columns.txHash]
-        txKey = row[Columns.txKey]
-        recipientAddress = row[Columns.recipientAddress]
+        txHash = try row.string(Columns.txHash)
+        txKey = try row.string(Columns.txKey)
+        recipientAddress = try row.string(Columns.recipientAddress)
 
         try super.init(row: row)
     }

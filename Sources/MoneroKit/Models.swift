@@ -63,6 +63,13 @@ public struct BalanceInfo: Equatable {
     }
 }
 
+extension AccountInfo {
+    init?(account: Account) {
+        guard let index = UInt32(exactly: account.index) else { return nil }
+        self.init(index: index, label: account.label, balance: BalanceInfo(all: account.all, unlocked: account.unlocked))
+    }
+}
+
 public enum SendPriority: Int, CaseIterable {
     case `default`, low, medium, high
 }
@@ -157,10 +164,17 @@ public enum SendAmount {
     case value(Int)
     case all
 
-    var value: UInt64 {
+    /// The amount for the bridge, where 0 means "send everything". A non-positive `.value` is
+    /// rejected: as 0 it would sweep the wallet.
+    func resolvedValue() throws -> UInt64 {
         switch self {
-        case .all: return UInt64(0)
-        case let .value(value): return UInt64(value)
+        case .all:
+            return 0
+        case let .value(value):
+            guard value > 0 else {
+                throw MoneroCoreError.transactionSendFailed("Invalid amount")
+            }
+            return UInt64(value)
         }
     }
 }

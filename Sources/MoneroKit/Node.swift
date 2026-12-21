@@ -14,6 +14,6 @@ public struct Node {
     }
 
     public var description: String {
-        "\(url.absoluteString) (\(isTrusted ? "trusted" : "untrusted")) \(login == nil ? "no credentials" : "has credentials")"
+        "\(redactedAddress(url.absoluteString)) (\(isTrusted ? "trusted" : "untrusted")) \(login == nil ? "no credentials" : "has credentials")"
     }
 }

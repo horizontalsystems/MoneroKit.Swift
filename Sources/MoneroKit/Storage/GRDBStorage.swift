@@ -2,12 +2,18 @@ import Foundation
 import GRDB
 
 class GrdbStorage {
-    var dbPool: DatabasePool
+    let dbPool: DatabasePool
 
-    init(databaseFilePath: String) {
-        dbPool = try! DatabasePool(path: databaseFilePath)
+    /// Throws when the database cannot be opened or migrated. Nothing is deleted or repaired here:
+    /// the caller decides what to do with a database that does not open.
+    init(databaseFilePath: String) throws {
+        var configuration = Configuration()
+        // The pool of a kit that is being replaced may still be closing on the same file.
+        configuration.busyMode = .timeout(1)
 
-        try? migrator.migrate(dbPool)
+        dbPool = try DatabasePool(path: databaseFilePath, configuration: configuration)
+
+        try migrator.migrate(dbPool)
     }
 
     var migrator: DatabaseMigrator {
@@ -132,28 +138,56 @@ class GrdbStorage {
             }
         }
 
+        // Marks a reset whose native files may not be removed yet. Databases of 0.2.13 get the
+        // table empty: their files are never removed at init.
+        migrator.registerMigration("createResetMarker") { db in
+            try db.create(table: Self.resetMarkerTable) { t in
+                t.column("id", .text).notNull().primaryKey(onConflict: .replace)
+            }
+        }
+
         return migrator
     }
 
-    func clearStorage() {
-        try! dbPool.write { db in
+    static let resetMarkerTable = "reset_marker"
+
+    /// True between the start of a reset (`clearStorage`) and `clearResetMarker`, which runs once
+    /// the native wallet files are removed.
+    func isResetPending() throws -> Bool {
+        try dbPool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(Self.resetMarkerTable)") ?? 0 > 0
+        }
+    }
+
+    func clearResetMarker() throws {
+        try dbPool.write { db in
+            try db.execute(sql: "DELETE FROM \(Self.resetMarkerTable)")
+        }
+    }
+
+    /// Clears what the wallet reports again after a restore, and marks the reset as started in the
+    /// same transaction: the next start (`Kit.startCore`) removes the native files if this reset
+    /// could not.
+    func clearStorage() throws {
+        try dbPool.write { db in
+            try db.execute(sql: "INSERT INTO \(Self.resetMarkerTable) (id) VALUES ('reset')")
             try Transaction.deleteAll(db)
             try Balance.deleteAll(db)
             try BlockHeights.deleteAll(db)
             try SubAddress.deleteAll(db)
-            try PrivateTxData.deleteAll(db)
+            // PrivateTxData stays: transaction keys cannot be read from the wallet file again.
             try Account.deleteAll(db)
         }
     }
 
-    func transaction(byHash: String) -> Transaction? {
-        try! dbPool.read { db in
+    func transaction(byHash: String) throws -> Transaction? {
+        try dbPool.read { db in
             try Transaction.filter(Transaction.Columns.hash == byHash).fetchOne(db)
         }
     }
 
-    func transactions(fromTimestamp: Int?, descending: Bool, type: TransactionFilterType?, limit: Int?, accountIndex: Int) -> [Transaction] {
-        try! dbPool.read { db in
+    func transactions(fromTimestamp: Int?, descending: Bool, type: TransactionFilterType?, limit: Int?, accountIndex: Int) throws -> [Transaction] {
+        try dbPool.read { db in
             var query = Transaction
                 .filter(Transaction.Columns.accountIndex == accountIndex)
                 .order(descending ? Transaction.Columns.timestamp.desc : Transaction.Columns.timestamp.asc)
@@ -174,8 +208,8 @@ class GrdbStorage {
         }
     }
 
-    func update(transactions: [Transaction]) {
-        try! dbPool.write { db in
+    func update(transactions: [Transaction]) throws {
+        try dbPool.write { db in
             try Transaction.deleteAll(db)
 
             for transaction in transactions {
@@ -186,8 +220,8 @@ class GrdbStorage {
 
     // Scoped to one account so a refresh of the active account cannot wipe the
     // other accounts' addresses.
-    func update(subAddresses: [SubAddress], accountIndex: Int) {
-        try! dbPool.write { db in
+    func update(subAddresses: [SubAddress], accountIndex: Int) throws {
+        try dbPool.write { db in
             try SubAddress.filter(SubAddress.Columns.accountIndex == accountIndex).deleteAll(db)
             for subAddress in subAddresses {
                 try subAddress.insert(db)
@@ -195,14 +229,14 @@ class GrdbStorage {
         }
     }
 
-    func add(subAddress: SubAddress) {
-        try! dbPool.write { db in
+    func add(subAddress: SubAddress) throws {
+        try dbPool.write { db in
             try subAddress.insert(db)
         }
     }
 
-    func update(accounts: [Account]) {
-        try! dbPool.write { db in
+    func update(accounts: [Account]) throws {
+        try dbPool.write { db in
             try Account.deleteAll(db)
             for account in accounts {
                 try account.insert(db)
@@ -210,87 +244,73 @@ class GrdbStorage {
         }
     }
 
-    func getAccounts() -> [Account] {
-        try! dbPool.read { db in
+    func getAccounts() throws -> [Account] {
+        try dbPool.read { db in
             try Account.order(Account.Columns.index.asc).fetchAll(db)
         }
     }
 
-    func update(balance: Balance) {
-        try! dbPool.write { db in
+    func update(balance: Balance) throws {
+        try dbPool.write { db in
             try Balance.deleteAll(db)
             try balance.insert(db)
         }
     }
 
-    func update(blockHeights: BlockHeights) {
-        try! dbPool.write { db in
+    func update(blockHeights: BlockHeights) throws {
+        try dbPool.write { db in
             try BlockHeights.deleteAll(db)
             try blockHeights.insert(db)
         }
     }
 
-    func addressExists(_ address: String) -> Bool {
-        try! dbPool.read { db in
-            try SubAddress.filter(SubAddress.Columns.address == address).fetchOne(db) != nil
+    /// Replaces every address's transaction count; addresses missing from `counts` get 0.
+    /// - Parameter counts: account index -> address index -> transaction count
+    func update(addressTransactionCounts counts: [Int: [Int: Int]]) throws {
+        try dbPool.write { db in
+            try SubAddress.updateAll(db, [SubAddress.Columns.transactionsCount.set(to: 0)])
+
+            for (accountIndex, accountCounts) in counts {
+                for (index, count) in accountCounts {
+                    try SubAddress
+                        .filter(SubAddress.Columns.index == index && SubAddress.Columns.accountIndex == accountIndex)
+                        .updateAll(db, [SubAddress.Columns.transactionsCount.set(to: count)])
+                }
+            }
         }
     }
 
-    func setAddressTransactionsCount(index: Int, accountIndex: Int, txCount: Int) {
-        _ = try! dbPool.write { db in
-            try SubAddress
-                .filter(SubAddress.Columns.index == index && SubAddress.Columns.accountIndex == accountIndex)
-                .updateAll(db, [SubAddress.Columns.transactionsCount.set(to: txCount)])
+    func getAllAddresses() throws -> [SubAddress] {
+        try dbPool.read { db in
+            try SubAddress.order(SubAddress.Columns.index.asc).fetchAll(db)
         }
     }
 
-    func getLastUnusedAddress(accountIndex: Int) -> SubAddress? {
-        try! dbPool.read { db in
-            try SubAddress
-                .filter(SubAddress.Columns.transactionsCount == 0 && SubAddress.Columns.accountIndex == accountIndex)
-                .order(SubAddress.Columns.index.desc)
-                .fetchOne(db)
-        }
-    }
-
-    func getAddress(index: Int, accountIndex: Int) -> SubAddress? {
-        try! dbPool.read { db in
-            try SubAddress
-                .filter(SubAddress.Columns.index == index && SubAddress.Columns.accountIndex == accountIndex)
-                .fetchOne(db)
-        }
-    }
-
-    func getAllAddresses(accountIndex: Int) -> [SubAddress] {
-        try! dbPool.read { db in
-            try SubAddress
-                .filter(SubAddress.Columns.accountIndex == accountIndex)
-                .order(SubAddress.Columns.index.asc)
-                .fetchAll(db)
-        }
-    }
-
-    func getBalance() -> Balance? {
-        try! dbPool.read { db in
+    func getBalance() throws -> Balance? {
+        try dbPool.read { db in
             try Balance.fetchOne(db)
         }
     }
 
-    func getBlockHeights() -> BlockHeights? {
-        try! dbPool.read { db in
+    func getBlockHeights() throws -> BlockHeights? {
+        try dbPool.read { db in
             try BlockHeights.fetchOne(db)
         }
     }
 
-    func savePrivateTxData(_ data: PrivateTxData) {
-        try! dbPool.write { db in
-            try data.insert(db)
+    func savePrivateTxData(_ rows: [PrivateTxData]) throws {
+        guard !rows.isEmpty else { return }
+
+        try dbPool.write { db in
+            for row in rows {
+                try row.insert(db)
+            }
         }
     }
 
-    func getPrivateTxData(byHash hash: String) -> PrivateTxData? {
-        try! dbPool.read { db in
-            try PrivateTxData.filter(PrivateTxData.Columns.txHash == hash).fetchOne(db)
+    func allPrivateTxData() throws -> [String: PrivateTxData] {
+        try dbPool.read { db in
+            try PrivateTxData.fetchAll(db).reduce(into: [:]) { $0[$1.txHash] = $1 }
         }
     }
 }

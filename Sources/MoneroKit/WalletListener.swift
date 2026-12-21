@@ -2,32 +2,49 @@ import CMonero
 import Foundation
 import HsToolKit
 
+/// All fields are only touched on `queue`.
 class WalletListener {
+    private static let queueKey = DispatchSpecificKey<Bool>()
+
+    private let queue = DispatchQueue(label: "monero.kit.wallet-listener-queue", qos: .utility)
     private var walletListenerPointer: UnsafeMutableRawPointer?
     private var walletPointer: UnsafeMutableRawPointer?
     private var isRunning = false
+    // Identifies the current start(), so that a tick left over from an earlier one stops.
+    private var pollId = 0
     private var lockedBalanceBlockHeight: UInt64?
-    private let queue = DispatchQueue(label: "monero.kit.wallet-listener-queue", qos: .utility)
-    var onNewTransaction: (() -> Void)?
+    private var onNewTransaction: (() -> Void)?
+    private let logger: Logger?
 
-    private func checkListener() {
-        guard let walletListenerPointer else { return }
+    init(logger: Logger?) {
+        self.logger = logger
+        queue.setSpecific(key: Self.queueKey, value: true)
+    }
 
-        let hasNewTransaction = MONERO_cw_WalletListener_isNewTransactionExist(walletListenerPointer)
-        let listenerHeight = MONERO_cw_WalletListener_height(walletListenerPointer)
+    private var isOnQueue: Bool {
+        DispatchQueue.getSpecific(key: Self.queueKey) == true
+    }
 
-        if hasNewTransaction {
-            // Has new transaction
-            onNewTransaction?()
-            MONERO_cw_WalletListener_resetIsNewTransactionExist(walletListenerPointer)
-        }
+    private func checkListener(pollId: Int) {
+        guard self.pollId == pollId, let walletListenerPointer else { return }
 
-        if let height = lockedBalanceBlockHeight {
-            let newHeight = listenerHeight
-            if newHeight > height, newHeight - height >= Kit.confirmationsThreshold {
+        do {
+            let hasNewTransaction = try nativeCall { MONERO_cw_WalletListener_isNewTransactionExist(walletListenerPointer) }
+            let newHeight = try nativeCall { MONERO_cw_WalletListener_height(walletListenerPointer) }
+
+            if hasNewTransaction {
+                // Reset first: a transaction that arrives during the callback sets the flag again
+                // and is not lost.
+                try nativeCall { MONERO_cw_WalletListener_resetIsNewTransactionExist(walletListenerPointer) }
+                onNewTransaction?()
+            }
+
+            if let height = lockedBalanceBlockHeight, newHeight > height, newHeight - height >= Kit.confirmationsThreshold {
                 onNewTransaction?()
                 lockedBalanceBlockHeight = nil
             }
+        } catch {
+            logger?.nativeError(error, context: "checkListener")
         }
 
         scheduleNextCheck()
@@ -36,55 +53,79 @@ class WalletListener {
     private func scheduleNextCheck() {
         guard isRunning else { return }
 
-        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
-            self?.checkListener()
+        queue.asyncAfter(deadline: .now() + 1) { [weak self, pollId] in
+            self?.checkListener(pollId: pollId)
         }
     }
 
-    func start(walletPointer: UnsafeMutableRawPointer?) {
+    /// Only called by MoneroCore.startServicesIfAllowed, with servicesStateLock held: the start is
+    /// enqueued under the lock, so a later stopAndDrain() always runs after it. It must not wait
+    /// for the queue, because the listener callback takes the same lock.
+    func start(walletPointer: UnsafeMutableRawPointer, onNewTransaction: @escaping () -> Void) {
+        queue.async { [weak self] in
+            self?._start(walletPointer: walletPointer, onNewTransaction: onNewTransaction)
+        }
+    }
+
+    private func _start(walletPointer: UnsafeMutableRawPointer, onNewTransaction: @escaping () -> Void) {
         guard !isRunning else { return }
+
+        do {
+            guard let listener = try nativeCall({ MONERO_cw_getWalletListener(walletPointer) }) else {
+                throw MoneroCoreError.walletNotInitialized
+            }
+            try nativeCall { MONERO_Wallet_startRefresh(walletPointer) }
+            walletListenerPointer = listener
+        } catch {
+            // Not marked as running, so that the next start tries again.
+            logger?.nativeError(error, context: "startListener")
+            return
+        }
+
         isRunning = true
-
+        pollId += 1
         self.walletPointer = walletPointer
-
-        walletListenerPointer = MONERO_cw_getWalletListener(walletPointer)
-        MONERO_Wallet_startRefresh(walletPointer)
+        self.onNewTransaction = onNewTransaction
 
         scheduleNextCheck()
     }
 
     func stop() {
+        if isOnQueue {
+            _stop()
+        } else {
+            queue.async { [weak self] in self?._stop() }
+        }
+    }
+
+    private func _stop() {
         isRunning = false
         onNewTransaction = nil
         walletListenerPointer = nil
 
         if let walletPointer {
-            MONERO_Wallet_stop(walletPointer)
+            do {
+                try nativeCall { MONERO_Wallet_stop(walletPointer) }
+            } catch {
+                logger?.nativeError(error, context: "stopListener")
+            }
         }
         walletPointer = nil
     }
 
-    /// stop() plus a wait for any in-flight listener tick to finish using its
-    /// pointers, with the cleared state published on the listener queue so later
-    /// timer fires observe it. Must not be called from the listener queue itself;
-    /// call sites run on the kit lifecycle queue before the wallet is closed.
+    /// stop() plus a wait for any in-flight listener tick to finish using its pointers. Call sites
+    /// run on the kit lifecycle queue before the wallet is closed or stored.
     func stopAndDrain() {
-        isRunning = false
-        queue.sync { [weak self] in
-            guard let self else { return }
-            isRunning = false
-            onNewTransaction = nil
-            walletListenerPointer = nil
-
-            if let walletPointer {
-                MONERO_Wallet_stop(walletPointer)
-            }
-            walletPointer = nil
+        if isOnQueue {
+            _stop()
+        } else {
+            queue.sync { _stop() }
         }
     }
 
     func setLockedBalanceHeight(height: UInt64) {
-        if lockedBalanceBlockHeight == nil {
+        queue.async { [weak self] in
+            guard let self, lockedBalanceBlockHeight == nil else { return }
             lockedBalanceBlockHeight = height
         }
     }

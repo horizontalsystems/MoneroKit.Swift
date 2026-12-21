@@ -28,10 +28,10 @@ public class SubAddress: Record {
     }
 
     required init(row: Row) throws {
-        address = row[Columns.address]
-        index = row[Columns.index]
-        transactionsCount = row[Columns.transactionsCount]
-        accountIndex = row[Columns.accountIndex]
+        address = try row.string(Columns.address)
+        index = try row.int(Columns.index)
+        transactionsCount = try row.int(Columns.transactionsCount)
+        accountIndex = try row.int(Columns.accountIndex)
 
         try super.init(row: row)
     }

@@ -8,41 +8,61 @@ class SyncStateManager {
     static let connectTimeout: TimeInterval = 30
 
     private var cancellables = Set<AnyCancellable>()
-    private var reachabilityManager: ReachabilityManager
+    private let reachabilityManager: ReachabilityManager
     private let logger: Logger?
-    private var isRunning = false
-    private var walletPointer: UnsafeMutableRawPointer?
-    private var cWalletPassword: UnsafeMutablePointer<CChar>?
+    private let restoreHeight: UInt64
 
     private let queue = DispatchQueue(label: "io.horizontalsystems.monero_kit.core_state_queue", qos: .utility)
 
+    // Guards every field below: they are used from the main, lifecycle, wallet and state queues.
+    // Never held during a native call or a callback.
+    private let lock = NSLock()
+    private var isRunning = false
+    private var walletPointer: UnsafeMutableRawPointer?
+    // Identifies the current start(), so that a tick left over from an earlier one stops.
+    private var pollId = 0
     private var connectStartTime: Date?
-    private var backgroundSyncSetupSuccess: Bool = false
-    private var restoreHeight: UInt64
     private var lastStoredBlockHeight: UInt64 = 0
-    private var status: WalletCoreStatus = .unknown
     private var isSynchronized: Bool = false
     private var daemonHeight: UInt64 = 0
-    private(set) var walletHeight: UInt64 = 0
-    private(set) var blockHeights: (UInt64, UInt64)?
+    private var _walletHeight: UInt64 = 0
+    private var _blockHeights: (UInt64, UInt64)?
+    private var _state: WalletState = .notSynced(error: WalletStateError.notStarted)
+    private var _onSyncStateChanged: ((WalletState) -> Void)?
 
-    var onSyncStateChanged: (() -> Void)?
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
 
-    var state: WalletState = .notSynced(error: WalletStateError.notStarted) {
-        didSet {
-            if oldValue != state {
-                onSyncStateChanged?()
-            }
-        }
+    /// Called with the new state, outside of the lock, on the queue that changed the state.
+    var onSyncStateChanged: ((WalletState) -> Void)? {
+        get { locked { _onSyncStateChanged } }
+        set { locked { _onSyncStateChanged = newValue } }
+    }
+
+    var state: WalletState {
+        locked { _state }
+    }
+
+    var walletHeight: UInt64 {
+        locked { _walletHeight }
+    }
+
+    var blockHeights: (UInt64, UInt64)? {
+        locked { _blockHeights }
     }
 
     var chunkOfBlocksSynced: Bool {
-        // Blocks before restore height are synced without transactions
-        if lastStoredBlockHeight < restoreHeight {
-            return false
-        }
+        locked {
+            // Blocks before restore height are synced without transactions
+            if lastStoredBlockHeight < restoreHeight {
+                return false
+            }
 
-        return lastStoredBlockHeight <= walletHeight && walletHeight - lastStoredBlockHeight >= Self.storeBlocksCount
+            return lastStoredBlockHeight <= _walletHeight && _walletHeight - lastStoredBlockHeight >= Self.storeBlocksCount
+        }
     }
 
     init(logger: Logger?, restoreHeight: UInt64, reachabilityManager: ReachabilityManager) {
@@ -53,13 +73,24 @@ class SyncStateManager {
         reachabilityManager.$isReachable
             .receive(on: queue)
             .sink { [weak self] isReachable in
-                self?.state = .idle(daemonReachable: isReachable)
+                self?.set(state: .idle(daemonReachable: isReachable))
             }
             .store(in: &cancellables)
     }
 
-    private func evaluateState() -> WalletState {
-        guard reachabilityManager.isReachable else {
+    func set(state: WalletState) {
+        let callback: ((WalletState) -> Void)? = locked {
+            guard _state != state else { return nil }
+            _state = state
+            return _onSyncStateChanged
+        }
+
+        callback?(state)
+    }
+
+    // Must be called with the lock held.
+    private func evaluateState(isReachable: Bool) -> WalletState {
+        guard isReachable else {
             return .idle(daemonReachable: false)
         }
 
@@ -67,112 +98,124 @@ class SyncStateManager {
             return .notSynced(error: .statusError("Connection timed out"))
         }
 
-        guard daemonHeight > 0, daemonHeight >= restoreHeight, walletHeight >= restoreHeight else {
+        guard daemonHeight > 0, daemonHeight >= restoreHeight, _walletHeight >= restoreHeight else {
             return .connecting(waiting: false)
         }
 
-        if daemonHeight == walletHeight, isSynchronized {
-            return .synced(lastBlockHeight: walletHeight)
+        if daemonHeight == _walletHeight, isSynchronized {
+            return .synced(lastBlockHeight: _walletHeight)
         }
 
-        let numberOfBlocksToSync = Int(daemonHeight - restoreHeight)
-        let numberOfBlocksSynced = Int(walletHeight - restoreHeight)
-        if numberOfBlocksToSync == 0 {
-            return .syncing(progress: 100, remainingBlocksCount: 0)
-        }
-
-        let progress = numberOfBlocksSynced * 100 / numberOfBlocksToSync
-        let remaining = numberOfBlocksToSync - numberOfBlocksSynced
+        let (progress, remaining) = syncProgress(current: _walletHeight, target: daemonHeight, start: restoreHeight)
         return .syncing(progress: progress, remainingBlocksCount: remaining)
     }
 
-    private func checkSyncState() {
-        guard let walletPtr = walletPointer else { return }
+    private func checkSyncState(pollId: Int) {
+        // The pointer stays valid for the whole tick: stopAndDrain() waits for it to finish.
+        guard let walletPtr = locked({ self.pollId == pollId ? walletPointer : nil }) else { return }
 
-        let previousWalletHeight = walletHeight
-        walletHeight = MONERO_Wallet_blockChainHeight(walletPtr)
+        let walletHeight: UInt64
+        let daemonHeight: UInt64
+        let isSynchronized: Bool
 
-        isSynchronized = MONERO_Wallet_synchronized(walletPtr)
-        let status = MONERO_Wallet_status(walletPtr)
+        do {
+            walletHeight = try nativeCall { MONERO_Wallet_blockChainHeight(walletPtr) }
+            isSynchronized = try nativeCall { MONERO_Wallet_synchronized(walletPtr) }
+            let status = try nativeCall { MONERO_Wallet_status(walletPtr) }
 
-        if status != 0 {
-            let errorCStr = MONERO_Wallet_errorString(walletPtr)
-            let errorStr = stringFromCString(errorCStr)
-            logger?.error("Wallet is in error state (\(status)): \(errorStr ?? "Unknown wallet error").")
-            state = .notSynced(error: WalletStateError.statusError(errorStr))
+            if status != 0 {
+                // Not the native message: it can contain file paths and node addresses, and the
+                // state is shown in the UI.
+                logger?.error("Wallet is in error state (\(status))")
+                set(state: .notSynced(error: WalletStateError.statusError("Wallet error (status \(status))")))
 
-            // Continue polling - the wallet may recover
-            scheduleNextCheck()
+                // Continue polling - the wallet may recover
+                scheduleNextCheck(pollId: pollId)
+                return
+            }
+
+            daemonHeight = try nativeCall { MONERO_Wallet_daemonBlockChainHeight(walletPtr) }
+        } catch {
+            // The heights of the last successful tick stay: a zero here would not be real.
+            logger?.nativeError(error, context: "checkSyncState")
+            set(state: .notSynced(error: WalletStateError.statusError("Native exception")))
+
+            scheduleNextCheck(pollId: pollId)
             return
         }
 
-        if lastStoredBlockHeight < restoreHeight {
-            lastStoredBlockHeight = walletHeight
+        let isReachable = reachabilityManager.isReachable
+
+        let newState: WalletState = locked {
+            if _walletHeight != walletHeight || self.daemonHeight != daemonHeight {
+                _blockHeights = (walletHeight, daemonHeight)
+            }
+
+            _walletHeight = walletHeight
+            self.daemonHeight = daemonHeight
+            self.isSynchronized = isSynchronized
+
+            if lastStoredBlockHeight < restoreHeight {
+                lastStoredBlockHeight = walletHeight
+            }
+
+            return evaluateState(isReachable: isReachable)
         }
 
-        let previousDaemonHeight = daemonHeight
-        daemonHeight = MONERO_Wallet_daemonBlockChainHeight(walletPtr)
+        set(state: newState)
 
-        if previousWalletHeight != walletHeight || previousDaemonHeight != daemonHeight {
-            blockHeights = (walletHeight, daemonHeight)
-        }
-
-        state = evaluateState()
-
-        scheduleNextCheck()
+        scheduleNextCheck(pollId: pollId)
     }
 
-    private func scheduleNextCheck() {
-        guard isRunning else { return }
+    private func scheduleNextCheck(pollId: Int) {
+        guard locked({ isRunning && self.pollId == pollId }) else { return }
 
         queue.asyncAfter(deadline: .now() + 5) { [weak self] in
-            self?.checkSyncState()
+            self?.checkSyncState(pollId: pollId)
         }
     }
 
     func validateReachable() {
         if !reachabilityManager.isReachable {
-            state = .idle(daemonReachable: false)
+            set(state: .idle(daemonReachable: false))
         }
     }
 
-    func start(walletPointer: UnsafeMutableRawPointer?, cWalletPassword: UnsafeMutablePointer<CChar>?) {
-        guard let walletPointer, let cWalletPassword else { return }
+    /// Only called by MoneroCore.startServicesIfAllowed, with servicesStateLock held. Does not
+    /// wait for the state queue, whose callbacks take that lock.
+    func start(walletPointer: UnsafeMutableRawPointer) {
+        let startedPollId: Int? = locked {
+            guard !isRunning else { return nil }
+            isRunning = true
+            pollId += 1
+            self.walletPointer = walletPointer
+            connectStartTime = Date()
+            return pollId
+        }
 
-        if isRunning { return }
-        isRunning = true
-
-        self.walletPointer = walletPointer
-        self.cWalletPassword = cWalletPassword
-        connectStartTime = Date()
-
-        scheduleNextCheck()
+        if let startedPollId {
+            scheduleNextCheck(pollId: startedPollId)
+        }
     }
 
     func stop() {
-        isRunning = false
-        connectStartTime = nil
-        walletPointer = nil
-        cWalletPassword = nil
-    }
-
-    /// stop() plus a wait for any in-flight poll tick to finish using the wallet
-    /// pointer, with the cleared state published on the poll queue so later timer
-    /// fires observe it. Must not be called from the poll queue itself; call sites
-    /// run on the kit lifecycle queue, right before the wallet is closed or stored.
-    func stopAndDrain() {
-        isRunning = false
-        queue.sync { [weak self] in
-            guard let self else { return }
+        locked {
             isRunning = false
             connectStartTime = nil
             walletPointer = nil
-            cWalletPassword = nil
         }
     }
 
+    /// stop() plus a wait for any in-flight poll tick to finish using the wallet pointer. Must
+    /// not be called from the poll queue itself; call sites run on the kit lifecycle queue,
+    /// right before the wallet is closed or stored.
+    func stopAndDrain() {
+        stop()
+        queue.sync {}
+    }
+
     func walletStored() {
-        lastStoredBlockHeight = walletHeight
+        locked { lastStoredBlockHeight = _walletHeight }
     }
 
     enum BackgroundSyncType: Int32 {

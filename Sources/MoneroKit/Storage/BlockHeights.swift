@@ -24,9 +24,9 @@ class BlockHeights: Record {
     }
 
     required init(row: Row) throws {
-        id = row[Columns.id]
-        daemonHeight = row[Columns.daemonHeight]
-        walletHeight = row[Columns.walletHeight]
+        id = try row.string(Columns.id)
+        daemonHeight = try row.int(Columns.daemonHeight)
+        walletHeight = try row.int(Columns.walletHeight)
 
         try super.init(row: row)
     }

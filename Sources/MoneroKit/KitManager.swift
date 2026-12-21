@@ -29,7 +29,7 @@ class KitManager {
                 waitingKitId = kitId
                 return .waiting
             } else {
-                runningKitId = kitId
+                setRunning(kitId: kitId)
                 return .running
             }
         }
@@ -44,7 +44,7 @@ class KitManager {
                     return .obselete
                 }
             } else {
-                runningKitId = kitId
+                setRunning(kitId: kitId)
                 return .running
             }
         }
@@ -55,6 +55,18 @@ class KitManager {
             if runningKitId == kitId {
                 runningKitId = nil
             }
+            if waitingKitId == kitId {
+                waitingKitId = nil
+            }
+        }
+    }
+
+    // Must be called on `queue`. A kit that runs no longer waits: a leftover id here would make
+    // every later restart stop the kit without starting it again.
+    private func setRunning(kitId: String) {
+        runningKitId = kitId
+        if waitingKitId == kitId {
+            waitingKitId = nil
         }
     }
 }

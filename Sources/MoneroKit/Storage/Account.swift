@@ -28,10 +28,10 @@ class Account: Record {
     }
 
     required init(row: Row) throws {
-        index = row[Columns.index]
-        label = row[Columns.label]
-        all = row[Columns.all] as Int64
-        unlocked = row[Columns.unlocked] as Int64
+        index = try row.int(Columns.index)
+        label = try row.optionalString(Columns.label)
+        all = try row.int64(Columns.all)
+        unlocked = try row.int64(Columns.unlocked)
 
         try super.init(row: row)
     }

@@ -16,6 +16,10 @@ class Balance: Record {
         super.init()
     }
 
+    convenience init(balanceInfo: BalanceInfo) {
+        self.init(all: UInt64(clamping: balanceInfo.all), unlocked: UInt64(clamping: balanceInfo.unlocked))
+    }
+
     override open class var databaseTableName: String {
         "Balance"
     }
@@ -27,9 +31,9 @@ class Balance: Record {
     }
 
     required init(row: Row) throws {
-        id = row[Columns.id]
-        all = row[Columns.all] as Int64
-        unlocked = row[Columns.unlocked] as Int64
+        id = try row.string(Columns.id)
+        all = try row.int64(Columns.all)
+        unlocked = try row.int64(Columns.unlocked)
 
         try super.init(row: row)
     }

@@ -32,7 +32,10 @@ public enum MoneroMnemonic {
 
     /// Selects the checksum word for `dataWords` (the first 24 words of a phrase): CRC32 over
     /// the concatenated `prefixLength`-letter prefixes picks which data word is repeated last.
+    /// Empty for an empty list.
     public static func checksumWord(dataWords: [String]) -> String {
+        guard !dataWords.isEmpty else { return "" }
+
         let prefixes = dataWords.map { String($0.prefix(prefixLength)) }.joined()
         let crc = crc32(Array(prefixes.utf8))
         return dataWords[Int(crc % UInt32(dataWords.count))]
