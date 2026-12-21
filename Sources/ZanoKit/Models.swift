@@ -142,10 +142,16 @@ public enum SendAmount {
     case value(Int)
     case all
 
-    var value: UInt64 {
+    /// 0 for `.all`. A non-positive `.value` is rejected.
+    func resolvedValue() throws -> UInt64 {
         switch self {
-        case .all: return UInt64(0)
-        case let .value(value): return UInt64(value)
+        case .all:
+            return 0
+        case let .value(value):
+            guard value > 0 else {
+                throw ZanoCoreError.transactionSendFailed("Invalid amount")
+            }
+            return UInt64(value)
         }
     }
 }

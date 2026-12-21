@@ -21,8 +21,8 @@ class WalletInfo: Record {
     }
 
     required init(row: Row) throws {
-        id = row[Columns.id]
-        creationTimestampText = row[Columns.creationTimestampText]
+        id = try row.string(Columns.id)
+        creationTimestampText = try row.string(Columns.creationTimestampText)
         try super.init(row: row)
     }
 
@@ -31,7 +31,11 @@ class WalletInfo: Record {
         container[Columns.creationTimestampText] = creationTimestampText
     }
 
-    var creationTimestamp: UInt64 {
-        UInt64(creationTimestampText) ?? 0
+    func creationTimestamp() throws -> UInt64 {
+        // A default here would look like a changed restore point and cause a rescan.
+        guard let timestamp = UInt64(creationTimestampText) else {
+            throw RowValueError(column: Columns.creationTimestampText.name)
+        }
+        return timestamp
     }
 }

@@ -7,37 +7,74 @@ class SyncStateManager {
     static let connectTimeout: TimeInterval = 30
 
     private var cancellables = Set<AnyCancellable>()
-    private var reachabilityManager: ReachabilityManager
+    private let reachabilityManager: ReachabilityManager
     private let logger: Logger?
     private let api: ZanoWalletAPI
-    private var isRunning = false
-    private var walletId: Int64?
+    private let restoreHeight: UInt64
 
     private let queue = DispatchQueue(label: "io.horizontalsystems.zano_kit.core_state_queue", qos: .userInitiated)
 
+    // Guards every field below: they are used from the main, lifecycle, wallet and state queues.
+    // Never held during a native call or a callback.
+    private let lock = NSLock()
+    private var isRunning = false
+    private var walletId: Int64?
+    // Identifies the current start(), so that a tick left over from an earlier one stops.
+    private var pollId = 0
     private var connectStartTime: Date?
-    private var restoreHeight: UInt64
     private var lastStoredBlockHeight: UInt64 = 0
     private var daemonHeight: UInt64 = 0
-    private(set) var walletHeight: UInt64 = 0
+    private var walletHeight: UInt64 = 0
     private var lastRefreshedHeight: UInt64 = 0
-    private(set) var blockHeights: (UInt64, UInt64)?
+    private var _blockHeights: (UInt64, UInt64)?
     private var isDaemonConnected: Bool = false
-    private(set) var isInLongRefresh: Bool = false
+    private var _isInLongRefresh: Bool = false
+    private var _state: WalletState = .notSynced(error: WalletStateError.notStarted)
+    private var _onSyncStateChanged: ((WalletState) -> Void)?
+    private var _onSyncedPoll: (() -> Void)?
+    private var _onBlockHeightsChanged: (() -> Void)?
 
-    var onSyncStateChanged: (() -> Void)?
-    var onSyncedPoll: (() -> Void)?
-    var onBlockHeightsChanged: ((UInt64, UInt64) -> Void)?
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
 
-    var state: WalletState = .notSynced(error: WalletStateError.notStarted) {
-        didSet {
-            if oldValue != state {
-                onSyncStateChanged?()
-            }
-        }
+    // The callbacks run outside of the lock, on the queue that caused them.
+
+    var onSyncStateChanged: ((WalletState) -> Void)? {
+        get { locked { _onSyncStateChanged } }
+        set { locked { _onSyncStateChanged = newValue } }
+    }
+
+    var onSyncedPoll: (() -> Void)? {
+        get { locked { _onSyncedPoll } }
+        set { locked { _onSyncedPoll = newValue } }
+    }
+
+    var onBlockHeightsChanged: (() -> Void)? {
+        get { locked { _onBlockHeightsChanged } }
+        set { locked { _onBlockHeightsChanged = newValue } }
+    }
+
+    var state: WalletState {
+        locked { _state }
+    }
+
+    var blockHeights: (UInt64, UInt64)? {
+        locked { _blockHeights }
+    }
+
+    var isInLongRefresh: Bool {
+        locked { _isInLongRefresh }
     }
 
     var chunkOfBlocksSynced: Bool {
+        locked { _chunkOfBlocksSynced }
+    }
+
+    // Must be read with the lock held.
+    private var _chunkOfBlocksSynced: Bool {
         if lastStoredBlockHeight < restoreHeight {
             return false
         }
@@ -53,13 +90,24 @@ class SyncStateManager {
         reachabilityManager.$isReachable
             .receive(on: queue)
             .sink { [weak self] isReachable in
-                self?.state = .idle(daemonReachable: isReachable)
+                self?.set(state: .idle(daemonReachable: isReachable))
             }
             .store(in: &cancellables)
     }
 
-    private func evaluateState() -> WalletState {
-        guard reachabilityManager.isReachable else {
+    func set(state: WalletState) {
+        let callback: ((WalletState) -> Void)? = locked {
+            guard _state != state else { return nil }
+            _state = state
+            return _onSyncStateChanged
+        }
+
+        callback?(state)
+    }
+
+    // Must be called with the lock held.
+    private func evaluateState(isReachable: Bool) -> WalletState {
+        guard isReachable else {
             return .idle(daemonReachable: false)
         }
 
@@ -75,34 +123,45 @@ class SyncStateManager {
         }
 
         // Check if synced (allow 1-2 blocks difference since daemon keeps getting new blocks)
-        if walletHeight + 2 >= daemonHeight, !isInLongRefresh {
+        if daemonHeight <= 2 || walletHeight >= daemonHeight - 2, !_isInLongRefresh {
             return .synced
         }
 
         // Calculate sync progress
         let effectiveRestoreHeight = min(restoreHeight, daemonHeight)
-        let numberOfBlocksToSync = Int(daemonHeight - effectiveRestoreHeight)
-        let numberOfBlocksSynced = Int(max(0, Int64(walletHeight) - Int64(effectiveRestoreHeight)))
-
-        if numberOfBlocksToSync <= 0 {
+        guard daemonHeight > effectiveRestoreHeight else {
             return .synced
         }
 
-        blockHeights = (walletHeight, daemonHeight)
-        let progress = min(100, numberOfBlocksSynced * 100 / numberOfBlocksToSync)
-        return .syncing(progress: progress, remainingBlocksCount: max(0, numberOfBlocksToSync - numberOfBlocksSynced))
+        _blockHeights = (walletHeight, daemonHeight)
+        let (progress, remaining) = syncProgress(current: walletHeight, target: daemonHeight, start: effectiveRestoreHeight)
+        return .syncing(progress: progress, remainingBlocksCount: remaining)
     }
 
-    private func checkSyncState() {
-        guard let wid = walletId else { return }
+    private func checkSyncState(pollId: Int) {
+        guard let wid = locked({ self.pollId == pollId ? walletId : nil }) else { return }
 
         // Call get_wallet_status to get sync info
-        guard let resultJson = api.getWalletStatus(walletId: wid),
+        let response: String?
+        do {
+            response = try api.getWalletStatus(walletId: wid)
+        } catch {
+            // The heights of the last successful tick stay; the state must not stay "syncing".
+            logger?.nativeError(error, context: "checkSyncState")
+            set(state: .notSynced(error: .statusError("The wallet status is not available")))
+            scheduleNextCheck(pollId: pollId)
+            return
+        }
+
+        // Without a status the heights of the last successful tick stay, and the state must not
+        // stay "syncing".
+        guard let resultJson = response,
               let data = resultJson.data(using: .utf8),
               let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
             logger?.error("Failed to get wallet status")
-            scheduleNextCheck()
+            set(state: .notSynced(error: .statusError("The wallet status is not available")))
+            scheduleNextCheck(pollId: pollId)
             return
         }
 
@@ -116,41 +175,66 @@ class SyncStateManager {
         //   "wallet_state": 1
         // }
 
-        // JSON numbers come as NSNumber, need to convert properly
-        let prevWalletHeight = walletHeight
-        let prevDaemonHeight = daemonHeight
+        let isReachable = reachabilityManager.isReachable
 
-        if let height = status["current_wallet_height"] as? NSNumber {
-            walletHeight = height.uint64Value
+        let heightsChanged: Bool
+        let wasInLongRefresh: Bool
+        let isInLongRefresh: Bool
+        let newState: WalletState
+        let chunkSyncedAtTransition: Bool
+        let stateChanged: Bool
+        let walletHeight: UInt64
+        let daemonHeight: UInt64
+
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+
+            let prevWalletHeight = self.walletHeight
+            let prevDaemonHeight = self.daemonHeight
+
+            // JSON numbers come as NSNumber, need to convert properly
+            if let height = status["current_wallet_height"] as? NSNumber {
+                self.walletHeight = height.uint64Value
+            }
+            if let height = status["current_daemon_height"] as? NSNumber {
+                self.daemonHeight = height.uint64Value
+            }
+            isDaemonConnected = status["is_daemon_connected"] as? Bool ?? false
+
+            wasInLongRefresh = _isInLongRefresh
+            isInLongRefresh = status["is_in_long_refresh"] as? Bool ?? false
+            _isInLongRefresh = isInLongRefresh
+
+            if lastStoredBlockHeight < restoreHeight {
+                lastStoredBlockHeight = self.walletHeight
+            }
+
+            walletHeight = self.walletHeight
+            daemonHeight = self.daemonHeight
+
+            heightsChanged = walletHeight != prevWalletHeight || daemonHeight != prevDaemonHeight
+            if heightsChanged {
+                _blockHeights = (walletHeight, daemonHeight)
+            }
+
+            newState = evaluateState(isReachable: isReachable)
+
+            // Captured before the state is set: its callback is ZanoCore's onSyncStateChanged,
+            // which reads chunkOfBlocksSynced and enqueues walletStored() on walletQueue — by the
+            // time transitionRefreshed is evaluated below, the checkpoint may already have
+            // advanced and a second read would disagree with what ZanoCore acted on.
+            chunkSyncedAtTransition = _chunkOfBlocksSynced
+            stateChanged = _state != newState
         }
-        if let height = status["current_daemon_height"] as? NSNumber {
-            daemonHeight = height.uint64Value
-        }
-        isDaemonConnected = status["is_daemon_connected"] as? Bool ?? false
 
-        let wasInLongRefresh = isInLongRefresh
-        isInLongRefresh = status["is_in_long_refresh"] as? Bool ?? false
-
-        if lastStoredBlockHeight < restoreHeight {
-            lastStoredBlockHeight = walletHeight
+        if heightsChanged {
+            onBlockHeightsChanged?()
         }
 
-        // Notify when block heights change
-        if walletHeight != prevWalletHeight || daemonHeight != prevDaemonHeight {
-            blockHeights = (walletHeight, daemonHeight)
-            onBlockHeightsChanged?(walletHeight, daemonHeight)
-        }
-
-        let newState = evaluateState()
         logger?.debug("Sync: wallet=\(walletHeight), daemon=\(daemonHeight), longRefresh=\(isInLongRefresh) -> \(newState.description)")
 
-        // Captured before the state assignment: its didSet fires ZanoCore's onSyncStateChanged,
-        // which reads chunkOfBlocksSynced and enqueues walletStored() on walletQueue — by the
-        // time transitionRefreshed is evaluated below, the checkpoint may already have advanced
-        // and a second read would disagree with what ZanoCore acted on.
-        let chunkSyncedAtTransition = chunkOfBlocksSynced
-        let stateChanged = state != newState
-        state = newState
+        set(state: newState)
 
         // ZanoCore already refreshes from onSyncStateChanged: unconditionally when the state
         // enters .synced, and when it enters .syncing at a chunk boundary. Both are common right
@@ -185,68 +269,70 @@ class SyncStateManager {
         }
 
         // Otherwise refresh only when the wallet advanced, so a synced idle wallet doesn't poll.
-        if case .synced = newState, walletHeight > lastRefreshedHeight {
-            lastRefreshedHeight = walletHeight
-            shouldRefresh = true
+        if case .synced = newState {
+            locked {
+                if walletHeight > lastRefreshedHeight {
+                    lastRefreshedHeight = walletHeight
+                    shouldRefresh = true
+                }
+            }
         }
 
         if shouldRefresh, !transitionRefreshed {
             onSyncedPoll?()
         }
 
-        scheduleNextCheck()
+        scheduleNextCheck(pollId: pollId)
     }
 
-    private func scheduleNextCheck() {
-        guard isRunning else { return }
+    private func scheduleNextCheck(pollId: Int) {
+        guard locked({ isRunning && self.pollId == pollId }) else { return }
 
         queue.asyncAfter(deadline: .now() + 5) { [weak self] in
-            self?.checkSyncState()
+            self?.checkSyncState(pollId: pollId)
         }
     }
 
     func validateReachable() {
         if !reachabilityManager.isReachable {
-            state = .idle(daemonReachable: false)
+            set(state: .idle(daemonReachable: false))
         }
     }
 
+    /// Only called by ZanoCore.startServicesIfAllowed, with servicesStateLock held. Does not wait
+    /// for the state queue, whose callbacks take that lock.
     func start(walletId: Int64) {
-        if isRunning { return }
-        isRunning = true
+        let startedPollId: Int? = locked {
+            guard !isRunning else { return nil }
+            isRunning = true
+            pollId += 1
+            self.walletId = walletId
+            connectStartTime = Date()
+            return pollId
+        }
 
-        self.walletId = walletId
-        connectStartTime = Date()
-
-        scheduleNextCheck()
+        if let startedPollId {
+            scheduleNextCheck(pollId: startedPollId)
+        }
     }
 
     func stop() {
-        isRunning = false
-        connectStartTime = nil
-        walletId = nil
-    }
-
-    /// stop() plus a wait for any in-flight poll tick to leave the C API, with the
-    /// cleared state published on the poll queue so later timer fires observe it.
-    /// Must not be called from the poll queue itself; call sites run on the kit
-    /// lifecycle queue, right before the wallet is closed and the library deinited.
-    func stopAndDrain() {
-        isRunning = false
-        queue.sync { [weak self] in
-            guard let self else { return }
+        locked {
             isRunning = false
             connectStartTime = nil
             walletId = nil
         }
     }
 
+    /// stop() plus a wait for any in-flight poll tick to leave the C API. Must not be called from
+    /// the poll queue itself; call sites run on the kit lifecycle queue, right before the wallet
+    /// is closed and the library deinited.
+    func stopAndDrain() {
+        stop()
+        queue.sync {}
+    }
+
     func walletStored() {
-        // Called from walletQueue; hop onto the state queue so lastStoredBlockHeight is only
-        // ever touched where checkSyncState reads it.
-        queue.async { [weak self] in
-            guard let self else { return }
-            lastStoredBlockHeight = walletHeight
-        }
+        locked { lastStoredBlockHeight = walletHeight }
     }
 }

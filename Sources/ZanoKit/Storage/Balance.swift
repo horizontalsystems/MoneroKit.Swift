@@ -31,11 +31,11 @@ class Balance: Record {
     }
 
     required init(row: Row) throws {
-        assetId = row[Columns.assetId]
-        total = row[Columns.total]
-        unlocked = row[Columns.unlocked]
-        awaitingIn = row[Columns.awaitingIn]
-        awaitingOut = row[Columns.awaitingOut]
+        assetId = try row.string(Columns.assetId)
+        total = try row.int64(Columns.total)
+        unlocked = try row.int64(Columns.unlocked)
+        awaitingIn = try row.int64(Columns.awaitingIn)
+        awaitingOut = try row.int64(Columns.awaitingOut)
 
         try super.init(row: row)
     }

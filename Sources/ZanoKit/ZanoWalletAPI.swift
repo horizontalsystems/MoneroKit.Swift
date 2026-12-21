@@ -12,47 +12,65 @@ class ZanoWalletAPI {
 
     // MARK: - Logging Helpers
 
-    private func logRequest(_ method: String, params: String? = nil) {
-        logger?.debug("📤 [ZANO API] \(method)")
-        if let params {
-            logger?.debug("   Request: \(params.prettyPrintedJSON() ?? params)")
-        }
+    // Method names and sizes only. Parameters and responses carry seeds, the secret derivation,
+    // the password, addresses, and file paths that contain the wallet id (the password).
+
+    private func logRequest(_ method: String) {
+        logger?.debug("[ZANO API] \(method)")
     }
 
     private func logResponse(_ method: String, response: String?) {
-        if let response {
-            logger?.debug("📥 [ZANO API] \(method) Response:")
-            logger?.debug("   \(response.prettyPrintedJSON() ?? response)")
-        } else {
-            logger?.debug("📥 [ZANO API] \(method) Response: nil")
-        }
+        logger?.debug("[ZANO API] \(method) response: \(response.map { "\($0.utf8.count) bytes" } ?? "nil")")
     }
 
     // MARK: - Library Initialization
 
-    func initLibrary(daemonAddress: String, workingDir: String, logLevel: Int32) -> String? {
+    /// Orders the static calls (fee, address checks, address and timestamp derivation, version)
+    /// against init2 and deinit, which build and destroy the library's global state. It is held
+    /// only for one native call, never across a call to another locked function.
+    static let libraryLock = NSLock()
+
+    static func locked<T>(_ body: () throws -> T) rethrows -> T {
+        libraryLock.lock()
+        defer { libraryLock.unlock() }
+        return try body()
+    }
+
+    /// For the calls reachable from the UI (address check, fee estimate, version): nil at once
+    /// whenever the lock is held by anyone (init2 or deinit, which can take seconds, or another
+    /// static call for a moment), so the caller uses its fallback instead of blocking the main
+    /// thread.
+    static func lockedIfFree<T>(_ body: () throws -> T) rethrows -> T? {
+        guard libraryLock.try() else { return nil }
+        defer { libraryLock.unlock() }
+        return try body()
+    }
+
+    /// The core's TX_DEFAULT_FEE: 0.01 ZANO. The fallback of a fee estimate, never charged.
+    static let defaultFee: UInt64 = 10_000_000_000
+
+    func initLibrary(daemonAddress: String, workingDir: String, logLevel: Int32) throws -> String? {
         // Split into host (preserving schema) and port separately so the C++ library
         // stores "https://host:port" as m_daemon_address, enabling SSL in check_connection().
         // This mirrors how react-native-zano calls ZANO_PlainWallet_init2.
         let (host, port) = ZanoWalletAPI.parseAddress(daemonAddress)
 
-        logRequest("ZANO_PlainWallet_init2", params: """
-        {
-            "host": "\(host)",
-            "port": "\(port)",
-            "working_dir": "\(workingDir)",
-            "log_level": \(logLevel)
-        }
-        """)
+        logRequest("ZANO_PlainWallet_init2")
 
-        let result = stringFromCString(ZANO_PlainWallet_init2(
-            (host as NSString).utf8String,
-            (port as NSString).utf8String,
-            (workingDir as NSString).utf8String,
-            logLevel
-        ))
+        let result = try Self.locked { try nativeString { ZANO_PlainWallet_init2(host, port, workingDir, logLevel) } }
 
         logResponse("ZANO_PlainWallet_init2", response: result)
+
+        // "OK" the first time; ALREADY_EXISTS when the library is already up, which is usable.
+        if let result, result != "OK" {
+            let (response, error) = parseResponse(result)
+            let returnCode = response?["return_code"] as? String
+
+            if error != nil || (returnCode != nil && returnCode != "OK" && returnCode != "ALREADY_EXISTS") {
+                throw ZanoCoreError.walletStatusError("The wallet library could not be started")
+            }
+        }
+
         return result
     }
 
@@ -93,27 +111,17 @@ class ZanoWalletAPI {
 
     // MARK: - Wallet Existence Check
 
-    func walletExists(path: String) -> Bool {
-        logRequest("ZANO_PlainWallet_isWalletExist", params: "{\"path\": \"\(path)\"}")
-        let exists = ZANO_PlainWallet_isWalletExist((path as NSString).utf8String)
-        logResponse("ZANO_PlainWallet_isWalletExist", response: "\(exists)")
-        return exists
+    func walletExists(path: String) throws -> Bool {
+        logRequest("ZANO_PlainWallet_isWalletExist")
+        return try nativeCall { ZANO_PlainWallet_isWalletExist(path) }
     }
 
     // MARK: - Wallet Open
 
-    func openWallet(path: String, password: String) -> String? {
-        logRequest("ZANO_PlainWallet_open", params: """
-        {
-            "path": "\(path)",
-            "password": "***"
-        }
-        """)
+    func openWallet(path: String, password: String) throws -> String? {
+        logRequest("ZANO_PlainWallet_open")
 
-        let result = stringFromCString(ZANO_PlainWallet_open(
-            (path as NSString).utf8String,
-            (password as NSString).utf8String
-        ))
+        let result = try nativeString { ZANO_PlainWallet_open(path, password) }
 
         logResponse("ZANO_PlainWallet_open", response: result)
         return result
@@ -121,22 +129,10 @@ class ZanoWalletAPI {
 
     // MARK: - Wallet Restore (Legacy)
 
-    func restoreWallet(seed: String, path: String, password: String, passphrase: String, seedWordsCount: Int) -> String? {
-        logRequest("ZANO_PlainWallet_restore", params: """
-        {
-            "seed": "*** (\(seedWordsCount) words)",
-            "path": "\(path)",
-            "password": "***",
-            "passphrase": "\(passphrase.isEmpty ? "(empty)" : "***")"
-        }
-        """)
+    func restoreWallet(seed: String, path: String, password: String, passphrase: String) throws -> String? {
+        logRequest("ZANO_PlainWallet_restore")
 
-        let result = stringFromCString(ZANO_PlainWallet_restore(
-            (seed as NSString).utf8String,
-            (path as NSString).utf8String,
-            (password as NSString).utf8String,
-            (passphrase as NSString).utf8String
-        ))
+        let result = try nativeString { ZANO_PlainWallet_restore(seed, path, password, passphrase) }
 
         logResponse("ZANO_PlainWallet_restore", response: result)
         return result
@@ -144,14 +140,10 @@ class ZanoWalletAPI {
 
     // MARK: - Sync Call (for global operations like restore_from_derivations)
 
-    func syncCall(method: String, instanceId: UInt64, params: String, logParams: String? = nil) -> String? {
-        logRequest("ZANO_PlainWallet_syncCall(\(method))", params: logParams ?? params)
+    func syncCall(method: String, instanceId: UInt64, params: String) throws -> String? {
+        logRequest("ZANO_PlainWallet_syncCall(\(method))")
 
-        let result = stringFromCString(ZANO_PlainWallet_syncCall(
-            (method as NSString).utf8String,
-            instanceId,
-            (params as NSString).utf8String
-        ))
+        let result = try nativeString { ZANO_PlainWallet_syncCall(method, instanceId, params) }
 
         logResponse("ZANO_PlainWallet_syncCall(\(method))", response: result)
         return result
@@ -159,7 +151,7 @@ class ZanoWalletAPI {
 
     // MARK: - Wallet Invoke (for wallet-specific operations)
 
-    func invoke(walletId: Int64, method: String, params: [String: Any]? = nil) -> String? {
+    func invoke(walletId: Int64, method: String, params: [String: Any]? = nil) throws -> String? {
         var request: [String: Any] = ["method": method]
         if let params {
             request["params"] = params
@@ -168,16 +160,14 @@ class ZanoWalletAPI {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: request),
               let jsonString = String(data: jsonData, encoding: .utf8)
         else {
+            // Thrown, not nil: nothing was sent, and nil would read as an unknown outcome.
             logger?.error("Failed to serialize invoke request for method: \(method)")
-            return nil
+            throw ZanoCoreError.walletStatusError("The request could not be built")
         }
 
-        logRequest("ZANO_PlainWallet_invoke(\(method))", params: jsonString)
+        logRequest("ZANO_PlainWallet_invoke(\(method))")
 
-        let result = stringFromCString(ZANO_PlainWallet_invoke(
-            walletId,
-            (jsonString as NSString).utf8String
-        ))
+        let result = try nativeString { ZANO_PlainWallet_invoke(walletId, jsonString) }
 
         logResponse("ZANO_PlainWallet_invoke(\(method))", response: result)
         return result
@@ -185,10 +175,10 @@ class ZanoWalletAPI {
 
     // MARK: - Wallet Status
 
-    func getWalletStatus(walletId: Int64) -> String? {
-        logRequest("ZANO_PlainWallet_getWalletStatus", params: "{\"wallet_id\": \(walletId)}")
+    func getWalletStatus(walletId: Int64) throws -> String? {
+        logRequest("ZANO_PlainWallet_getWalletStatus")
 
-        let result = stringFromCString(ZANO_PlainWallet_getWalletStatus(walletId))
+        let result = try nativeString { ZANO_PlainWallet_getWalletStatus(walletId) }
 
         logResponse("ZANO_PlainWallet_getWalletStatus", response: result)
         return result
@@ -196,77 +186,85 @@ class ZanoWalletAPI {
 
     // MARK: - Close Wallet
 
-    func closeWallet(walletId: Int64) -> String? {
-        logRequest("ZANO_PlainWallet_closeWallet", params: "{\"wallet_id\": \(walletId)}")
+    func closeWallet(walletId: Int64) {
+        logRequest("ZANO_PlainWallet_closeWallet")
 
-        let result = stringFromCString(ZANO_PlainWallet_closeWallet(walletId))
+        do {
+            let result = try nativeString { ZANO_PlainWallet_closeWallet(walletId) }
+            logResponse("ZANO_PlainWallet_closeWallet", response: result)
+        } catch {
+            logger?.nativeError(error, context: "closeWallet")
+        }
+    }
 
-        logResponse("ZANO_PlainWallet_closeWallet", response: result)
+    /// Shuts the library down. Closes any wallet still open in it.
+    func deinitLibrary() {
+        logRequest("ZANO_PlainWallet_deinit")
 
-        ZANO_PlainWallet_deinit()
-
-        return result
+        do {
+            try Self.locked { try nativeCall { ZANO_PlainWallet_deinit() } }
+        } catch {
+            logger?.nativeError(error, context: "deinit")
+        }
     }
 
     // MARK: - Address Validation
 
-    func getAddressInfo(address: String) -> String? {
-        logRequest("ZANO_PlainWallet_getAddressInfo", params: "{\"address\": \"\(address)\"}")
+    enum AddressInfo {
+        /// The library lock is held by someone else (see `lockedIfFree`).
+        case busy
+        case result(String?)
+    }
 
-        let result = stringFromCString(ZANO_PlainWallet_getAddressInfo(
-            (address as NSString).utf8String
-        ))
+    func getAddressInfo(address: String) throws -> AddressInfo {
+        logRequest("ZANO_PlainWallet_getAddressInfo")
+
+        guard let result = try Self.lockedIfFree({ try nativeString { ZANO_PlainWallet_getAddressInfo(address) } }) else {
+            return .busy
+        }
 
         logResponse("ZANO_PlainWallet_getAddressInfo", response: result)
-        return result
+        return .result(result)
     }
 
     // MARK: - Fee Estimation
 
-    func getCurrentTxFee(priority: UInt64) -> UInt64 {
-        logRequest("ZANO_PlainWallet_getCurrentTxFee", params: "{\"priority\": \(priority)}")
-
-        let fee = ZANO_PlainWallet_getCurrentTxFee(priority)
-
-        logResponse("ZANO_PlainWallet_getCurrentTxFee", response: "\(fee)")
-        return fee
+    /// The fee a send uses: waits for init2 or deinit to finish, never a fallback. Off the main
+    /// thread only.
+    static func estimateFee(priority: UInt64) throws -> UInt64 {
+        try locked { try nativeCall { ZANO_PlainWallet_getCurrentTxFee(priority) } }
     }
 
-    /// Static method for fee estimation (doesn't require logging)
-    static func estimateFee(priority: UInt64) -> UInt64 {
-        ZANO_PlainWallet_getCurrentTxFee(priority)
+    /// nil at once while the library lock is held by anyone (see `lockedIfFree`).
+    static func estimateFeeIfFree(priority: UInt64) throws -> UInt64? {
+        try lockedIfFree { try nativeCall { ZANO_PlainWallet_getCurrentTxFee(priority) } }
     }
 
     // MARK: - Timestamp from Seed Word
 
     /// Get timestamp embedded in the last word of a legacy Zano seed
-    static func getTimestampFromWord(_ word: String) -> UInt64 {
+    static func getTimestampFromWord(_ word: String) throws -> UInt64 {
         var passwordUsed = false
-        let timestamp = ZANO_getTimestampFromWord(
-            (word as NSString).utf8String,
-            &passwordUsed
-        )
 
-        return timestamp
+        do {
+            return try locked { try nativeCall { ZANO_getTimestampFromWord(word, &passwordUsed) } }
+        } catch {
+            // The native message quotes the seed word.
+            throw ZanoKitError.invalidSeed
+        }
     }
 
     // MARK: - Address Generation
 
     /// Derive a Zano address from a legacy seed phrase (25 or 26 words)
-    static func generateAddress(seed: String, seedPassword: String) -> String? {
-        let result = stringFromCString(ZANO_generateAddress(
-            (seed as NSString).utf8String,
-            (seedPassword as NSString).utf8String
-        ))
+    static func generateAddress(seed: String, seedPassword: String) throws -> String? {
+        let result = try locked { try nativeString { ZANO_generateAddress(seed, seedPassword) } }
         return result.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// Derive a Zano address from a 32-byte secret derivation hex (BIP39 path)
-    static func generateAddress(secretDerivationHex: String, isAuditable: Bool) -> String? {
-        let result = stringFromCString(ZANO_generateAddressFromDerivation(
-            (secretDerivationHex as NSString).utf8String,
-            isAuditable
-        ))
+    static func generateAddress(secretDerivationHex: String, isAuditable: Bool) throws -> String? {
+        let result = try locked { try nativeString { ZANO_generateAddressFromDerivation(secretDerivationHex, isAuditable) } }
         return result.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
@@ -298,9 +296,22 @@ extension ZanoWalletAPI {
         return (nil, nil)
     }
 
-    /// Check if address is valid
-    func isValidAddress(_ address: String) -> Bool {
-        guard let resultJson = getAddressInfo(address: address),
+    /// The library's check, or whenever the library lock is held by anyone (see `lockedIfFree`),
+    /// `ZanoAddressFormat.isValid`: prefix, length and checksum, without the key point checks of
+    /// the library. Mainnet only: on another network the fallback rejects.
+    func isValidAddress(_ address: String, networkType: NetworkType) -> Bool {
+        let info: AddressInfo
+        do {
+            info = try getAddressInfo(address: address)
+        } catch {
+            return false
+        }
+
+        guard case let .result(resultJson) = info else {
+            return ZanoAddressFormat.isValid(address, networkType: networkType)
+        }
+
+        guard let resultJson,
               let data = resultJson.data(using: .utf8),
               let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {

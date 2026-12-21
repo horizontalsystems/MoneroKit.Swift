@@ -27,10 +27,10 @@ class SentTransfer: Record {
     }
 
     required init(row: Row) throws {
-        txHash = row[Columns.txHash]
-        assetId = row[Columns.assetId]
-        amount = row[Columns.amount]
-        address = row[Columns.address]
+        txHash = try row.string(Columns.txHash)
+        assetId = try row.string(Columns.assetId)
+        amount = try row.int64(Columns.amount)
+        address = try row.string(Columns.address)
         try super.init(row: row)
     }
 

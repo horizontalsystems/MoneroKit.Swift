@@ -37,16 +37,14 @@ class Asset: Record {
     }
 
     required init(row: Row) throws {
-        assetId = row[Columns.assetId]
-        ticker = row[Columns.ticker]
-        fullName = row[Columns.fullName]
-        decimalPoint = row[Columns.decimalPoint]
+        assetId = try row.string(Columns.assetId)
+        ticker = try row.string(Columns.ticker)
+        fullName = try row.string(Columns.fullName)
+        decimalPoint = try row.int(Columns.decimalPoint)
         // Stored as TEXT to handle values > Int64.max
-        let totalMaxSupplyStr: String = row[Columns.totalMaxSupply]
-        totalMaxSupply = UInt64(totalMaxSupplyStr) ?? 0
-        let currentSupplyStr: String = row[Columns.currentSupply]
-        currentSupply = UInt64(currentSupplyStr) ?? 0
-        metaInfo = row[Columns.metaInfo]
+        totalMaxSupply = try UInt64(row.string(Columns.totalMaxSupply)) ?? 0
+        currentSupply = try UInt64(row.string(Columns.currentSupply)) ?? 0
+        metaInfo = try row.optionalString(Columns.metaInfo)
 
         try super.init(row: row)
     }

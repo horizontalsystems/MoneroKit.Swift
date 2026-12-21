@@ -112,6 +112,23 @@ public class RestoreHeight {
         "2026-08-01": 3_796_087,
     ]
 
+    private static func makeUtcCalendar() -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    /// Locale and calendar are fixed: by default a formatter follows the device, and e.g. the
+    /// Buddhist calendar reads "2014" as the Gregorian year 1471.
+    static func makeDayFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = makeUtcCalendar()
+        formatter.timeZone = formatter.calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+
     public static func getHeight(date: Date) -> Int64 {
         (try? getHeightOrEstimate(date: date)) ?? 0
     }
@@ -123,16 +140,10 @@ public class RestoreHeight {
     }
 
     public static func getDate(height: Int64) -> Date {
-        let utcTimeZone = TimeZone(identifier: "UTC")!
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = utcTimeZone
-
-        let formatter = DateFormatter()
-        formatter.timeZone = utcTimeZone
-        formatter.dateFormat = "yyyy-MM-dd"
+        let formatter = makeDayFormatter()
 
         // Zano genesis: May 9, 2019
-        let genesisDate = formatter.date(from: "2019-05-09")!
+        let genesisDate = Date(timeIntervalSince1970: 1_557_360_000)
 
         // If height is 0 or negative, return genesis date
         guard height > 0 else {
@@ -194,9 +205,7 @@ public class RestoreHeight {
     }
 
     private static func getHeightOrEstimate(date: Date) throws -> Int64 {
-        let utcTimeZone = TimeZone(identifier: "UTC")!
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = utcTimeZone
+        let calendar = makeUtcCalendar()
 
         let year = calendar.component(.year, from: date)
         let month = calendar.component(.month, from: date)
@@ -212,14 +221,12 @@ public class RestoreHeight {
         let query = date
 
         // Date formatter for UTC
-        let formatter = DateFormatter()
-        formatter.timeZone = utcTimeZone
-        formatter.dateFormat = "yyyy-MM-dd"
+        let formatter = makeDayFormatter()
 
         let queryDate = formatter.string(from: date)
 
         // Get first day of the month
-        let firstOfMonth = calendar.dateInterval(of: .month, for: date)!.start
+        let firstOfMonth = calendar.dateInterval(of: .month, for: date)?.start ?? date
         let prevDate = formatter.string(from: firstOfMonth)
 
         // Lookup blockheight at first of the month

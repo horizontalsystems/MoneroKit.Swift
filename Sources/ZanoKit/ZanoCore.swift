@@ -19,20 +19,72 @@ class ZanoCore {
     private let walletPassword: String
     private let workingDir: String
     private let zanoCoreLogLevel: Int32
-    private let storedCreationTimestamp: UInt64?
+    // Captured at init: `wallet` is cleared after the first open, so it cannot be compared with
+    // the stored value later. Only touched on the lifecycle queue (start).
+    private let creationTimestamp: UInt64?
+    private var storedCreationTimestamp: UInt64?
     private let onFirstRestore: ((UInt64) -> Void)?
 
-    // Zano uses wallet_id (int64) instead of pointer
-    private(set) var walletId: Int64?
-    var daemonAddress: String
+    // Zano uses wallet_id (int64) instead of pointer. Only touched on walletQueue.
+    private var walletId: Int64?
+    private var startError: WalletStateError?
+    let daemonAddress: String
+
+    // Set while the wallet is closed. Every start of the poll checks it in startServicesIfAllowed
+    // while holding the lock. Lock order: servicesStateLock, then the SyncStateManager lock.
+    private let servicesStateLock = NSLock()
+    private var servicesStopped = false
+
+    // Guards the cached values below: they are used from the wallet, lifecycle, event and client queues.
+    private let cacheLock = NSLock()
 
     // In-memory map of sent transfer info keyed by txHash.
     // Kit populates this from GRDB on init and updates it after each send.
-    var sentTransfersMap: [String: SendResult] = [:]
+    private var sentTransfersMap: [String: SendResult] = [:]
 
+    // The last reported values.
     private var assets: [Asset] = []
     private var balances: [AssetBalance] = []
     private var transactions: [Transaction] = []
+    private var _walletAddress = ""
+
+    private func withCache<T>(_ body: () -> T) -> T {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return body()
+    }
+
+    func setSentTransfers(_ transfers: [SendResult]) {
+        withCache {
+            sentTransfersMap = transfers.reduce(into: [:]) { $0[$1.txHash] = $1 }
+        }
+    }
+
+    private func sentTransfer(txHash: String) -> SendResult? {
+        withCache { sentTransfersMap[txHash] }
+    }
+
+    // An empty address never replaces a known one.
+    private func update(walletAddress: String) {
+        guard !walletAddress.isEmpty else { return }
+        withCache { _walletAddress = walletAddress }
+    }
+
+    var walletAddress: String {
+        withCache { _walletAddress }
+    }
+
+    /// Makes the next refresh report all values even when they did not change. Called when the
+    /// reported values were not stored. Balances stay readable for `getBalance`.
+    func invalidateCache() {
+        withCache { cacheInvalidated = [.assets, .balances, .transactions] }
+    }
+
+    private enum CachedValue {
+        case assets, balances, transactions
+    }
+
+    private var cacheInvalidated: Set<CachedValue> = []
 
     // Asset ids not yet confirmed in the wallet's local whitelist this session.
     // assets_whitelist_add resolves the descriptor from the daemon, so attempts only make
@@ -45,35 +97,45 @@ class ZanoCore {
 
     /// Update assets only if changed, then notify delegate
     private func updateAssets(_ newAssets: [Asset]) {
-        guard assets != newAssets else { return }
-        assets = newAssets
-        globalEventQueue.async { [weak self] in
-            guard let self else { return }
-            delegate?.assetsDidChange(assets: assets)
+        // Enqueued under the lock: reports from the lifecycle and wallet queues keep their order.
+        withCache {
+            guard assets != newAssets || cacheInvalidated.contains(.assets) else { return }
+            assets = newAssets
+            cacheInvalidated.remove(.assets)
+
+            globalEventQueue.async { [weak self] in
+                self?.delegate?.assetsDidChange(assets: newAssets)
+            }
         }
     }
 
     /// Update balances only if changed, then notify delegate
     private func updateBalances(_ newBalances: [AssetBalance]) {
-        guard balances != newBalances else { return }
-        balances = newBalances
-        globalEventQueue.async { [weak self] in
-            guard let self else { return }
-            delegate?.balancesDidChange(balances: balances)
+        // Enqueued under the lock: reports from the lifecycle and wallet queues keep their order.
+        withCache {
+            guard balances != newBalances || cacheInvalidated.contains(.balances) else { return }
+            balances = newBalances
+            cacheInvalidated.remove(.balances)
+
+            globalEventQueue.async { [weak self] in
+                self?.delegate?.balancesDidChange(balances: newBalances)
+            }
         }
     }
 
     /// Update transactions only if changed, then notify delegate
     private func updateTransactions(_ newTransactions: [Transaction]) {
-        guard transactions != newTransactions else { return }
-        transactions = newTransactions
-        globalEventQueue.async { [weak self] in
-            guard let self else { return }
-            delegate?.transactionsDidChange(transactions: transactions)
+        // Enqueued under the lock: reports from the lifecycle and wallet queues keep their order.
+        withCache {
+            guard transactions != newTransactions || cacheInvalidated.contains(.transactions) else { return }
+            transactions = newTransactions
+            cacheInvalidated.remove(.transactions)
+
+            globalEventQueue.async { [weak self] in
+                self?.delegate?.transactionsDidChange(transactions: newTransactions)
+            }
         }
     }
-
-    private(set) var walletAddress: String = ""
 
     var state: WalletState {
         stateManager.state
@@ -83,7 +145,7 @@ class ZanoCore {
         stateManager.blockHeights
     }
 
-    init(wallet: ZanoWallet, walletPath: String, workingDir: String, walletPassword: String, daemonAddress: String, networkType: NetworkType, reachabilityManager: ReachabilityManager, logger: Logger?, zanoCoreLogLevel: Int32?, storedCreationTimestamp: UInt64?, pinnedAssetIds: [String], onFirstRestore: ((UInt64) -> Void)?) {
+    init(wallet: ZanoWallet, walletPath: String, workingDir: String, walletPassword: String, daemonAddress: String, networkType: NetworkType, reachabilityManager: ReachabilityManager, logger: Logger?, zanoCoreLogLevel: Int32?, storedCreationTimestamp: UInt64?, pinnedAssetIds: [String], onFirstRestore: ((UInt64) -> Void)?) throws {
         self.wallet = wallet
         self.walletPath = walletPath
         self.workingDir = workingDir
@@ -92,63 +154,92 @@ class ZanoCore {
         self.networkType = networkType
         self.logger = logger
         self.zanoCoreLogLevel = zanoCoreLogLevel ?? 0
+        creationTimestamp = wallet.creationTimestamp
         self.storedCreationTimestamp = storedCreationTimestamp
         self.pinnedAssetIds = pinnedAssetIds
         self.onFirstRestore = onFirstRestore
         api = ZanoWalletAPI(logger: logger)
 
-        stateManager = SyncStateManager(api: api, logger: logger, restoreHeight: wallet.restoreHeight, reachabilityManager: reachabilityManager)
+        stateManager = try SyncStateManager(api: api, logger: logger, restoreHeight: wallet.restoreHeight(), reachabilityManager: reachabilityManager)
 
-        stateManager.onSyncStateChanged = { [weak self] in
-            self?.onSyncStateChanged()
+        stateManager.onSyncStateChanged = { [weak self] state in
+            self?.onSyncStateChanged(state)
         }
 
         stateManager.onSyncedPoll = { [weak self] in
             self?.refresh() // refresh() dispatches onto walletQueue itself
         }
 
-        stateManager.onBlockHeightsChanged = { [weak self] _, _ in
+        stateManager.onBlockHeightsChanged = { [weak self] in
             self?.globalEventQueue.async { [weak self] in
                 guard let self else { return }
                 delegate?.walletStateDidChange(state: state)
             }
         }
 
-        walletAddress = (try? Self.address(wallet: wallet)) ?? ""
+        // The address is reported again when the wallet opens.
+        do {
+            _walletAddress = try Self.address(wallet: wallet)
+        } catch {
+            logger?.storageError(error, context: "address")
+        }
     }
 
     deinit {
         wallet.clear()
     }
 
+    /// False once the secret was cleared after the first open: the wallet files must then stay,
+    /// because a restore is not possible until the kit is created again with the seed.
+    var canRestore: Bool {
+        !wallet.isCleared
+    }
+
     // MARK: - Wallet Operations
 
+    // Only touched on the lifecycle queue (start and stop).
+    private var libraryInitialized = false
+
     private func initializeLibrary() throws {
-        _ = api.initLibrary(daemonAddress: daemonAddress, workingDir: workingDir, logLevel: zanoCoreLogLevel)
+        // Set first: an init that throws halfway must still be shut down. A deinit of a library
+        // that is not initialised returns normally (checked on the simulator).
+        libraryInitialized = true
+        _ = try api.initLibrary(daemonAddress: daemonAddress, workingDir: workingDir, logLevel: zanoCoreLogLevel)
+    }
+
+    // Also closes a wallet that opened but whose response could not be read: without its id it
+    // cannot be closed alone.
+    private func deinitializeLibrary() {
+        guard libraryInitialized else { return }
+        libraryInitialized = false
+        api.deinitLibrary()
     }
 
     private func openOrRestoreWallet() throws {
-        let walletExists = api.walletExists(path: walletPath)
+        let walletExists = try api.walletExists(path: walletPath)
 
         let resultJson: String?
 
         if walletExists {
-            logger?.debug("wallet exists at path \(walletPath), opening")
-            resultJson = api.openWallet(path: walletPath, password: walletPassword)
+            logger?.debug("Opening wallet")
+            resultJson = try api.openWallet(path: walletPath, password: walletPassword)
         } else {
-            logger?.debug("Restoring wallet to: \(walletPath)")
+            logger?.debug("Restoring wallet")
+
+            guard canRestore else {
+                throw ZanoCoreError.seedRequired
+            }
 
             switch wallet {
             case let .bip39(words, passphrase, creationTimestamp):
                 resultJson = try restoreFromBip39(words: words, passphrase: passphrase, creationTimestamp: creationTimestamp)
 
             case let .legacy(words, passphrase):
-                resultJson = api.restoreWallet(
+                resultJson = try api.restoreWallet(
                     seed: words.joined(separator: " "),
                     path: walletPath,
                     password: walletPassword,
-                    passphrase: passphrase,
-                    seedWordsCount: words.count
+                    passphrase: passphrase
                 )
             }
         }
@@ -163,12 +254,9 @@ class ZanoCore {
               let result = response["result"] as? [String: Any]
         else {
             // Check for error
-            if let data = json.data(using: .utf8),
-               let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let error = response["error"] as? [String: Any],
-               let message = error["message"] as? String
-            {
-                throw ZanoCoreError.walletRecoveryFailed(message)
+            if let error = api.parseResponse(json).error {
+                // The code only: the message can contain the wallet path.
+                throw ZanoCoreError.walletRecoveryFailed("The wallet could not be \(walletExists ? "opened" : "restored") (error \(error.code))")
             }
             throw ZanoCoreError.walletRecoveryFailed("Failed to parse wallet response")
         }
@@ -177,35 +265,37 @@ class ZanoCore {
             throw ZanoCoreError.walletRecoveryFailed("No wallet_id in response")
         }
 
-        if case let .bip39(_, _, creationTimestamp) = wallet {
-            if walletExists {
-                if let stored = storedCreationTimestamp {
-                    if stored != creationTimestamp {
-                        _ = api.closeWallet(walletId: walletIdValue)
+        if let creationTimestamp {
+            if walletExists, let stored = storedCreationTimestamp {
+                if stored != creationTimestamp {
+                    if canRestore {
+                        api.closeWallet(walletId: walletIdValue)
                         throw ZanoCoreError.restoreHeightDontMatch
                     }
-                } else {
-                    onFirstRestore?(creationTimestamp)
+
+                    // The seed was cleared after the first open, so a restore is not possible
+                    // now: the readable wallet is used, and a new kit restores it.
+                    logger?.warning("Creation timestamp differs; kept until the seed is loaded again")
                 }
             } else {
+                storedCreationTimestamp = creationTimestamp
                 onFirstRestore?(creationTimestamp)
             }
         }
 
-        walletId = walletIdValue
-
-        // Extract address from wi (wallet info)
+        // Before the wallet id is published: a refresh can run as soon as it is, and its balances
+        // must come after these open-time ones.
         if let wi = result["wi"] as? [String: Any],
            let address = wi["address"] as? String
         {
-            walletAddress = address
-            logger?.debug("Wallet address: \(address)")
+            update(walletAddress: address)
 
-            // Parse initial balances
             if let balancesArray = wi["balances"] as? [[String: Any]] {
                 parseBalancesResponse(balancesArray)
             }
         }
+
+        walletQueue.sync { walletId = walletIdValue }
 
         wallet.clear()
         logger?.debug("Wallet opened with id: \(walletIdValue)")
@@ -230,11 +320,10 @@ class ZanoCore {
             throw ZanoCoreError.walletRecoveryFailed("Failed to build restore params")
         }
 
-        return api.syncCall(
+        return try api.syncCall(
             method: "restore_from_derivations",
             instanceId: 0,
-            params: jsonString,
-            logParams: nil
+            params: jsonString
         )
     }
 
@@ -269,10 +358,10 @@ class ZanoCore {
             parsedAssets.append(asset)
 
             // Parse balance
-            let total = (balanceInfo["total"] as? NSNumber)?.int64Value ?? 0
-            let unlocked = (balanceInfo["unlocked"] as? NSNumber)?.int64Value ?? 0
-            let awaitingIn = (balanceInfo["awaiting_in"] as? NSNumber)?.int64Value ?? 0
-            let awaitingOut = (balanceInfo["awaiting_out"] as? NSNumber)?.int64Value ?? 0
+            let total = Self.clampedAmount(balanceInfo["total"])
+            let unlocked = Self.clampedAmount(balanceInfo["unlocked"])
+            let awaitingIn = Self.clampedAmount(balanceInfo["awaiting_in"])
+            let awaitingOut = Self.clampedAmount(balanceInfo["awaiting_out"])
 
             let balance = AssetBalance(
                 assetId: assetId,
@@ -307,10 +396,10 @@ class ZanoCore {
             throw ZanoCoreError.walletNotInitialized
         }
 
-        let (result, error) = api.parseResponse(api.invoke(walletId: wid, method: "assets_whitelist_add", params: ["asset_id": assetId]))
+        let (result, error) = try api.parseResponse(api.invoke(walletId: wid, method: "assets_whitelist_add", params: ["asset_id": assetId]))
 
         if let error {
-            throw ZanoCoreError.walletStatusError("\(error.code) - \(error.message)")
+            throw ZanoCoreError.walletStatusError("Error \(error.code)")
         }
 
         guard let result else {
@@ -342,9 +431,9 @@ class ZanoCore {
                 throw ZanoCoreError.walletNotInitialized
             }
 
-            let (_, error) = api.parseResponse(api.invoke(walletId: wid, method: "assets_whitelist_remove", params: ["asset_id": assetId]))
+            let (_, error) = try api.parseResponse(api.invoke(walletId: wid, method: "assets_whitelist_remove", params: ["asset_id": assetId]))
             if let error {
-                throw ZanoCoreError.walletStatusError("\(error.code) - \(error.message)")
+                throw ZanoCoreError.walletStatusError("Error \(error.code)")
             }
         }
     }
@@ -386,19 +475,21 @@ class ZanoCore {
                     pendingPinAssetIds.remove(assetId)
                     pinLock.unlock()
                 } catch {
-                    logger?.debug("Pinning asset \(assetId) to whitelist failed: \(error)")
+                    logger?.nativeError(error, context: "pinAsset")
                 }
             }
         }
     }
 
-    private func onSyncStateChanged() {
+    private func onSyncStateChanged(_ newState: WalletState) {
         globalEventQueue.async { [weak self] in
             guard let self else { return }
+            // The current state, not newState: two changes from different queues may arrive here
+            // in the opposite order, and the last event must carry the actual state.
             delegate?.walletStateDidChange(state: state)
         }
 
-        switch state {
+        switch newState {
         case .connecting, .notSynced: ()
 
         case .synced:
@@ -428,10 +519,20 @@ class ZanoCore {
 
         case let .idle(daemonReachable):
             if daemonReachable {
-                startWalletServices()
+                handleDaemonReachable()
             } else {
                 stopWalletServices()
             }
+        }
+    }
+
+    // nil when the call failed: the caller keeps its previous values.
+    private func read(_ method: String, walletId: Int64, params: [String: Any]? = nil) -> String? {
+        do {
+            return try api.invoke(walletId: walletId, method: method, params: params)
+        } catch {
+            logger?.nativeError(error, context: method)
+            return nil
         }
     }
 
@@ -440,9 +541,9 @@ class ZanoCore {
     private func storeWallet() {
         guard let wid = walletId else { return }
 
-        let (_, error) = api.parseResponse(api.invoke(walletId: wid, method: "store"))
+        let (_, error) = api.parseResponse(read("store", walletId: wid))
         if let error {
-            logger?.debug("Store wallet failed: \(error.code) - \(error.message)")
+            logger?.debug("Store wallet failed: \(error.code)")
         }
     }
 
@@ -457,7 +558,7 @@ class ZanoCore {
             return
         }
 
-        guard let resultJson = api.invoke(walletId: wid, method: "getbalance") else { return }
+        guard let resultJson = read("getbalance", walletId: wid) else { return }
 
         let (result, _) = api.parseResponse(resultJson)
         guard let result else { return }
@@ -484,7 +585,7 @@ class ZanoCore {
 
         // v3: the v1 call is legacy — its entries carry only the native-coin amount/is_income
         // and no per-asset subtransfers, so confidential asset transfers are invisible.
-        guard let resultJson = api.invoke(walletId: wid, method: "get_recent_txs_and_info3", params: params) else {
+        guard let resultJson = read("get_recent_txs_and_info3", walletId: wid, params: params) else {
             logger?.debug("Fetch transactions: no response (wallet may be busy)")
             return
         }
@@ -492,7 +593,7 @@ class ZanoCore {
         let (result, error) = api.parseResponse(resultJson)
 
         if let error {
-            logger?.debug("Fetch transactions error: \(error.code) - \(error.message)")
+            logger?.debug("Fetch transactions error: \(error.code)")
             return
         }
 
@@ -518,7 +619,7 @@ class ZanoCore {
                     remoteAddress = remoteAddresses.first
                 }
                 if remoteAddress == nil {
-                    remoteAddress = sentTransfersMap[txHash]?.address
+                    remoteAddress = sentTransfer(txHash: txHash)?.address
                 }
 
                 // Track how many records this transaction contributes (used below for self-send synthesis)
@@ -642,8 +743,7 @@ class ZanoCore {
                     // txRecordsCreated, suppressing the employed_entries self-send synthesis that
                     // should handle exactly that case.
                     let type: TransactionType = isIncome ? .incoming : .outgoing
-                    let amount = (tx["amount"] as? NSNumber)?.int64Value ?? 0
-                    let storedAmount: Int64 = isIncome ? abs(amount) : abs(amount) - Int64(fee)
+                    let storedAmount = Self.legacyAmount(tx["amount"], fee: fee, isIncome: isIncome)
 
                     fetchedTransactions.append(Transaction(
                         hash: txHash,
@@ -666,62 +766,26 @@ class ZanoCore {
                 // employed_entries synthesis below; an incoming one has no rescue and would
                 // silently vanish from history, so leave a trace.
                 if txRecordsCreated == 0, isIncome {
-                    logger?.warning("Incoming transfer \(txHash) yielded no history records (no usable subtransfer legs)")
+                    logger?.warning("An incoming transfer yielded no history records (no usable subtransfer legs)")
                 }
 
                 // Detect self-sends where remote_addresses is absent and sentTransfers is empty
                 // (e.g. after app restart). For CA self-sends the API omits remote_addresses and
                 // places no CA entry in subtransfers — but employed_entries shows CA received == CA spent
                 // (net = 0), which is only possible when all funds returned to the same wallet.
-                if txRecordsCreated == 0, !isIncome, let employed = tx["employed_entries"] as? [String: Any] {
-                    let receiveEntries = (employed["receive"] as? [[String: Any]]) ?? []
-                    let spentEntries = (employed["spent"] as? [[String: Any]]) ?? []
-
-                    var receivedByAsset: [String: [UInt64]] = [:]
-                    for entry in receiveEntries {
-                        let eAssetId = entry["asset_id"] as? String ?? ZanoAssetId
-                        let eAmount = (entry["amount"] as? NSNumber)?.uint64Value ?? 0
-                        receivedByAsset[eAssetId, default: []].append(eAmount)
-                    }
-                    var totalSpentByAsset: [String: UInt64] = [:]
-                    for entry in spentEntries {
-                        let eAssetId = entry["asset_id"] as? String ?? ZanoAssetId
-                        let eAmount = (entry["amount"] as? NSNumber)?.uint64Value ?? 0
-                        totalSpentByAsset[eAssetId, default: 0] += eAmount
-                    }
-
-                    var sentToSelfTxs: [Transaction] = []
-                    for (assetId, amounts) in receivedByAsset {
-                        let totalReceived = amounts.reduce(0, +)
-                        if let totalSpent = totalSpentByAsset[assetId], totalReceived > 0,
-                           (assetId == ZanoAssetId) ? totalReceived + fee == totalSpent : totalReceived == totalSpent
-                        {
-                            let sentAmount: UInt64
-                            if let sentInfo = sentTransfersMap[txHash], sentInfo.assetId == assetId {
-                                sentAmount = sentInfo.amount
-                            } else {
-                                // Heuristic: minimum individual output is the likely sent amount
-                                sentAmount = amounts.first ?? totalReceived
-                            }
-                            sentToSelfTxs.append(Transaction(
-                                hash: txHash,
-                                assetId: assetId,
-                                type: .sentToSelf,
-                                blockHeight: height,
-                                amount: Int64(sentAmount),
-                                fee: fee,
-                                isPending: height == 0,
-                                isFailed: false,
-                                timestamp: timestamp,
-                                note: comment,
-                                recipientAddress: walletAddress.isEmpty ? nil : walletAddress
-                            ))
-                        }
-                    }
-                    if !sentToSelfTxs.isEmpty {
-                        let txToAdd = sentToSelfTxs.first(where: { $0.assetId != ZanoAssetId }) ?? sentToSelfTxs.first!
-                        fetchedTransactions.append(txToAdd)
-                    }
+                if txRecordsCreated == 0, !isIncome, let employed = tx["employed_entries"] as? [String: Any],
+                   let selfSend = Self.selfSendTransaction(
+                       txHash: txHash,
+                       employedEntries: employed,
+                       fee: fee,
+                       height: height,
+                       timestamp: timestamp,
+                       comment: comment,
+                       sentTransfer: sentTransfer(txHash: txHash),
+                       walletAddress: walletAddress
+                   )
+                {
+                    fetchedTransactions.append(selfSend)
                 }
             }
         }
@@ -729,10 +793,55 @@ class ZanoCore {
         updateTransactions(fetchedTransactions.sorted { $0.timestamp > $1.timestamp })
     }
 
+    /// The only place that starts the poll. Runs on walletQueue, where walletId is valid, and holds
+    /// servicesStateLock from the check to the end of the start: the start either completes before
+    /// stop() sets the flag, and is then drained, or does not happen.
+    private func startServicesIfAllowed(walletId: Int64) {
+        servicesStateLock.lock()
+        defer { servicesStateLock.unlock() }
+
+        guard !servicesStopped else { return }
+
+        stateManager.start(walletId: walletId)
+    }
+
+    private var areWalletServicesAllowed: Bool {
+        servicesStateLock.lock()
+        defer { servicesStateLock.unlock() }
+        return !servicesStopped
+    }
+
+    private func set(servicesStopped: Bool) {
+        servicesStateLock.lock()
+        self.servicesStopped = servicesStopped
+        servicesStateLock.unlock()
+    }
+
+    // Must run on walletQueue.
     private func startWalletServices() {
-        guard let wid = walletId else { return }
-        stateManager.state = .connecting(waiting: false)
-        stateManager.start(walletId: wid)
+        guard let walletId, areWalletServicesAllowed else { return }
+
+        // Before the lock is taken in startServicesIfAllowed: the state callback must never run
+        // while it is held.
+        stateManager.set(state: .connecting(waiting: false))
+        startServicesIfAllowed(walletId: walletId)
+    }
+
+    // Called on the state queue, so it must not wait for walletQueue.
+    private func handleDaemonReachable() {
+        walletQueue.async { [weak self] in
+            guard let self else { return }
+
+            // The daemon became unreachable again while this was waiting for the queue.
+            if case .idle(daemonReachable: false) = state { return }
+
+            if walletId == nil, let startError {
+                // The wallet did not open: `.idle` would hide that.
+                stateManager.set(state: .notSynced(error: startError))
+            } else {
+                startWalletServices()
+            }
+        }
     }
 
     private func stopWalletServices() {
@@ -742,26 +851,50 @@ class ZanoCore {
     // MARK: - Public Methods
 
     func setConnectingState(waiting: Bool) {
-        stateManager.state = .connecting(waiting: waiting)
+        stateManager.set(state: .connecting(waiting: waiting))
+    }
+
+    func setStartError(_ error: Error) {
+        // Shown to the user: the fixed text of the kit's own errors, otherwise the sanitised
+        // description. Storage and file errors carry SQL and paths, and paths hold the wallet id.
+        let text = error is ZanoCoreError || error is ZanoKitError ? error.localizedDescription : SanitizedError.description(of: error)
+        let startError = WalletStateError.startError(text)
+        walletQueue.sync { self.startError = startError }
+        stateManager.set(state: .notSynced(error: startError))
     }
 
     func start() throws {
-        try initializeLibrary()
-        try openOrRestoreWallet()
+        set(servicesStopped: false)
+        walletQueue.sync { startError = nil }
+
+        // A restart after a failed start must not initialise the library a second time.
+        deinitializeLibrary()
+
+        do {
+            try initializeLibrary()
+            try openOrRestoreWallet()
+        } catch {
+            deinitializeLibrary()
+            throw error
+        }
 
         pinLock.lock()
         pendingPinAssetIds = Set(pinnedAssetIds)
         pinLock.unlock()
 
         stateManager.validateReachable()
-        startWalletServices()
+        walletQueue.sync { startWalletServices() }
     }
 
     func stop() {
+        // From here on nothing can start the poll again. The flag's lock is released before
+        // draining, because the callbacks being drained take it.
+        set(servicesStopped: true)
+
         // Wait for any in-flight state poll to leave the C API before tearing the
         // library down; the flag-based stop alone cannot guarantee that, and
-        // closeWallet ends in ZANO_PlainWallet_deinit, which destroys the wallets
-        // manager under any call still executing inside it.
+        // ZANO_PlainWallet_deinit destroys the wallets manager under any call still
+        // executing inside it.
         stateManager.stopAndDrain()
 
         // Take the wallet id on the wallet queue: refreshes queued after this see
@@ -772,8 +905,12 @@ class ZanoCore {
             return wid
         }
 
-        guard let wid else { return }
-        _ = api.closeWallet(walletId: wid)
+        if let wid {
+            api.closeWallet(walletId: wid)
+        }
+
+        // Also after a failed start, when no wallet is open.
+        deinitializeLibrary()
     }
 
     func refresh() {
@@ -789,7 +926,14 @@ class ZanoCore {
 
     // MARK: - Send Transaction
 
+    // Serialized on walletQueue, so that the wallet cannot be closed while it is sending.
     func send(to address: String, assetId: String = ZanoAssetId, amount: UInt64, fee: UInt64, mixin: Int = 10, comment: String?) throws -> SendResult {
+        try walletQueue.sync {
+            try _send(to: address, assetId: assetId, amount: amount, fee: fee, mixin: mixin, comment: comment)
+        }
+    }
+
+    private func _send(to address: String, assetId: String, amount: UInt64, fee: UInt64, mixin: Int, comment: String?) throws -> SendResult {
         guard let wid = walletId else {
             throw ZanoCoreError.walletNotInitialized
         }
@@ -817,55 +961,213 @@ class ZanoCore {
             transferParams["comment"] = comment
         }
 
-        guard let resultJson = api.invoke(walletId: wid, method: "transfer", params: transferParams) else {
-            throw ZanoCoreError.transactionSendFailed("No response from wallet")
+        let response: String?
+        do {
+            response = try api.invoke(walletId: wid, method: "transfer", params: transferParams)
+        } catch ZanoCoreError.nativeException {
+            // The exception may have been raised after the transaction was relayed, so this is not
+            // a plain failure.
+            logger?.error("Transfer: native exception")
+            throw maybeSent()
         }
 
-        let (result, error) = api.parseResponse(resultJson)
+        // Parsed once. Without a readable answer the transfer may still have been relayed.
+        guard let data = response?.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            logger?.error("Transfer: no readable response")
+            throw maybeSent()
+        }
 
-        if let error {
-            if let matchedError = ZanoCoreError.match(error.message) {
+        if let error = json["error"] as? [String: Any] {
+            let code = error["code"] as? Int ?? -1
+            let message = error["message"] as? String ?? ""
+
+            if let matchedError = ZanoCoreError.match(message) {
                 throw matchedError
             }
-            throw ZanoCoreError.transactionSendFailed(error.message)
+
+            // Only errors raised before the relay are plain failures.
+            if let failure = Self.preRelayFailure(message: message) {
+                throw failure
+            }
+
+            // The code only: the message can carry addresses and amounts.
+            logger?.error("Transfer: error \(code)")
+            throw maybeSent()
         }
 
-        guard let result, let txHash = result["tx_hash"] as? String else {
-            throw ZanoCoreError.transactionSendFailed("No transaction hash in response")
+        guard let result = json["result"] as? [String: Any], let txHash = result["tx_hash"] as? String else {
+            logger?.error("Transfer: no transaction hash in the response")
+            throw maybeSent()
         }
 
         let sendResult = SendResult(txHash: txHash, assetId: assetId, amount: amount, address: address)
-        sentTransfersMap[txHash] = sendResult
+        withCache { sentTransfersMap[txHash] = sendResult }
 
         // Refresh to update balance and transactions
-        walletQueue.async { [weak self] in
-            self?.refresh()
-        }
+        refresh()
 
         return sendResult
+    }
+
+    /// The transfer errors known to be raised while the transaction is built, before anything is
+    /// relayed. The wallet RPC of the bundled library writes "NAME: details" or "NAME - details"
+    /// (the literals "WALLET_RPC_ERROR_CODE_GENERIC_TRANSFER_ERROR: " and
+    /// "WALLET_RPC_ERROR_CODE_WRONG_ADDRESS - ..." are in its strings); the plain wallet answers
+    /// with the bare name. A GENERIC_TRANSFER_ERROR carries the wallet's own error name after it,
+    /// matched with or without a separator, and only by its exact name. Every other error,
+    /// TX_REJECTED, DAEMON_IS_BUSY, DISCONNECTED, TX_FREEZE_PERIOD (the daemon's answer to the
+    /// relay) and a GENERIC_TRANSFER_ERROR with an unknown name included, may come after the relay
+    /// and is reported as possibly sent. The numeric code is not matched: the names are the ones
+    /// in the library, the numbers could not be checked against it.
+    static func preRelayFailure(message: String) -> ZanoCoreError? {
+        let generic = "WALLET_RPC_ERROR_CODE_GENERIC_TRANSFER_ERROR"
+        if message.hasPrefix(generic) {
+            let rest = message.dropFirst(generic.count).drop { separators.contains($0) }
+            return definiteFailures[String(leadingName(rest))]
+        }
+
+        // The whole name only: the next character must be a separator, or the message ends.
+        for (name, failure) in rpcDefiniteFailures where message.hasPrefix(name) {
+            let next = message.dropFirst(name.count).first
+            return next.map { separators.contains($0) } ?? true ? failure : nil
+        }
+
+        return definiteFailures[String(leadingName(message[...]))]
+    }
+
+    /// What may follow an error name.
+    private static let separators: Set<Character> = [":", " ", "-", ","]
+
+    private static func leadingName(_ text: Substring) -> Substring {
+        text.prefix { !separators.contains($0) }
+    }
+
+    private static let notEnoughMoney = ZanoCoreError.transactionSendFailed("Not enough funds for the amount and the fee")
+    private static let wrongAddress = ZanoCoreError.transactionSendFailed("The address is not valid")
+    private static let notEnoughOutputs = ZanoCoreError.transactionSendFailed("Not enough outputs to build the transaction")
+    private static let notCreated = ZanoCoreError.transactionSendFailed("The transaction could not be created")
+
+    /// The wallet RPC names, matched as the first word of the message: none is a prefix of another.
+    private static let rpcDefiniteFailures: [(String, ZanoCoreError)] = [
+        ("WALLET_RPC_ERROR_CODE_NOT_ENOUGH_MONEY", notEnoughMoney),
+        ("WALLET_RPC_ERROR_CODE_WRONG_ADDRESS", wrongAddress),
+        ("WALLET_RPC_ERROR_CODE_WRONG_MIXINS_FOR_AUDITABLE_WALLET", notEnoughOutputs),
+        ("WALLET_RPC_ERROR_CODE_WRONG_ARGUMENT", notCreated),
+        ("WALLET_RPC_ERROR_CODE_WRONG_PAYMENT_ID", notCreated),
+        ("API_RETURN_CODE_WALLET_FEE_TOO_LOW", .transactionSendFailed("The fee is too low")),
+    ]
+
+    /// The wallet's own error names, matched exactly: leading a message, or after a
+    /// GENERIC_TRANSFER_ERROR.
+    private static let definiteFailures: [String: ZanoCoreError] = [
+        "NOT_ENOUGH_MONEY": notEnoughMoney,
+        "WRONG_ADDRESS": wrongAddress,
+        "BAD_ARG_INVALID_ADDRESS": wrongAddress,
+        "NOT_ENOUGH_OUTPUTS_FOR_MIXING": notEnoughOutputs,
+        "TX_IS_TOO_BIG": .transactionSendFailed("The transaction is too big"),
+        "BAD_ARG": notCreated,
+        "BAD_ARG_EMPTY_DESTINATIONS": notCreated,
+        "BAD_ARG_INVALID_JSON": notCreated,
+        "BAD_ARG_UNKNOWN_DECIMAL_POINT": notCreated,
+        "BAD_ARG_WRONG_AMOUNT": notCreated,
+        "BAD_ARG_WRONG_PAYMENT_ID": notCreated,
+    ]
+
+    // The refresh shows the transaction if it was sent.
+    private func maybeSent() -> ZanoCoreError {
+        refresh()
+        return .transactionCommitFailed("The transaction may have been sent. Check the transaction list before sending again.")
     }
 
     // MARK: - Balance Helpers
 
     func getBalance(forAssetId assetId: String) -> AssetBalance? {
-        balances.first { $0.assetId == assetId }
+        // After any refresh that is already running, so that "send all" uses its result.
+        walletQueue.sync {
+            withCache { balances.first { $0.assetId == assetId } }
+        }
     }
 
     func getNativeBalance() -> AssetBalance? {
         getBalance(forAssetId: ZanoAssetId)
     }
 
+    // MARK: - Amount Parsing
+
+    // Amounts of confidential assets are daemon-supplied 64-bit values that anyone can choose, so
+    // these functions must not trap for any input: they run on every sync.
+
+    static func clampedAmount(_ value: Any?) -> Int64 {
+        guard let number = value as? NSNumber, number.compare(0) == .orderedDescending else { return 0 }
+        return Int64(clamping: number.uint64Value)
+    }
+
+    static func legacyAmount(_ value: Any?, fee: UInt64, isIncome: Bool) -> Int64 {
+        let amount = Int64(clamping: ((value as? NSNumber)?.int64Value ?? 0).magnitude)
+        return isIncome ? amount : amount - Int64(clamping: fee)
+    }
+
+    /// Builds the record of a transfer whose funds all came back to this wallet, or nil when the
+    /// entries do not show that. An asset whose total does not fit into UInt64 is skipped.
+    static func selfSendTransaction(txHash: String, employedEntries: [String: Any], fee: UInt64, height: UInt64, timestamp: Int, comment: String?, sentTransfer: SendResult?, walletAddress: String) -> Transaction? {
+        func amountsByAsset(_ key: String) -> [String: [UInt64]] {
+            let entries = employedEntries[key] as? [[String: Any]] ?? []
+            return entries.reduce(into: [:]) { result, entry in
+                let assetId = entry["asset_id"] as? String ?? ZanoAssetId
+                let amount = (entry["amount"] as? NSNumber)?.uint64Value ?? 0
+                result[assetId, default: []].append(amount)
+            }
+        }
+
+        let spentByAsset = amountsByAsset("spent")
+        var transactions: [Transaction] = []
+
+        for (assetId, received) in amountsByAsset("receive").sorted(by: { $0.key < $1.key }) {
+            guard let totalReceived = safeSum(received), totalReceived > 0,
+                  let totalSpent = spentByAsset[assetId].flatMap({ safeSum($0) }),
+                  let expectedSpent = assetId == ZanoAssetId ? safeSum([totalReceived, fee]) : totalReceived,
+                  expectedSpent == totalSpent
+            else { continue }
+
+            let sentAmount: UInt64
+            if let sentTransfer, sentTransfer.assetId == assetId {
+                sentAmount = sentTransfer.amount
+            } else {
+                // Heuristic: the first individual output is the likely sent amount
+                sentAmount = received.first ?? totalReceived
+            }
+
+            transactions.append(Transaction(
+                hash: txHash,
+                assetId: assetId,
+                type: .sentToSelf,
+                blockHeight: height,
+                amount: Int64(clamping: sentAmount),
+                fee: fee,
+                isPending: height == 0,
+                isFailed: false,
+                timestamp: timestamp,
+                note: comment,
+                recipientAddress: walletAddress.isEmpty ? nil : walletAddress
+            ))
+        }
+
+        return transactions.first { $0.assetId != ZanoAssetId } ?? transactions.first
+    }
+
     // MARK: - Static Methods
 
-    static func isValid(address: String) -> Bool {
+    static func isValid(address: String, networkType: NetworkType) -> Bool {
         let api = ZanoWalletAPI(logger: nil)
-        return api.isValidAddress(address)
+        return api.isValidAddress(address, networkType: networkType)
     }
 
     static func address(wallet: ZanoWallet) throws -> String {
         switch wallet {
         case let .legacy(words, passphrase):
-            guard let address = ZanoWalletAPI.generateAddress(
+            guard let address = try ZanoWalletAPI.generateAddress(
                 seed: words.joined(separator: " "),
                 seedPassword: passphrase
             ) else {
@@ -875,7 +1177,7 @@ class ZanoCore {
 
         case let .bip39(words, passphrase, _):
             let hex = try secretDerivationFromBip39(mnemonic: words, passphrase: passphrase)
-            guard let address = ZanoWalletAPI.generateAddress(
+            guard let address = try ZanoWalletAPI.generateAddress(
                 secretDerivationHex: hex,
                 isAuditable: false
             ) else {

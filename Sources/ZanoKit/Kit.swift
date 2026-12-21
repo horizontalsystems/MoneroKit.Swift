@@ -7,6 +7,8 @@ public class Kit {
 
     private let zanoCore: ZanoCore
     private let storage: GrdbStorage
+    private let snapshot: WalletSnapshot
+    private let logger: Logger
     private let kitId = UUID().uuidString
     private let lifecycleQueue = DispatchQueue(label: "io.horizontalsystems.zano_kit.kit_lifecycle_queue", qos: .utility)
     private let walletDirectoryName: String
@@ -18,11 +20,27 @@ public class Kit {
     ///   connection is up. Defaults to the bundled global-whitelist snapshot on mainnet (empty on
     ///   testnet) so those assets stay visible when the wallet's runtime whitelist fetch fails.
     public init(wallet: ZanoWallet, walletId: String, daemonAddress: String, networkType: NetworkType = .mainnet, reachabilityManager: ReachabilityManager, logger: Logger?, zanoCoreLogLevel: Int32? = nil, pinnedAssetIds: [String]? = nil) throws {
+        // Before any file is touched: an empty seed cannot open or restore anything.
+        guard !wallet.isCleared else {
+            throw ZanoKitError.invalidSeed
+        }
+
         let baseDirectoryName = "ZanoKit/\(walletId)/network_\(networkType.rawValue)"
         let baseDirectoryUrl = try FileHandler.directoryURL(for: baseDirectoryName)
 
         let databasePath = baseDirectoryUrl.appendingPathComponent("storage").path
-        storage = GrdbStorage(databaseFilePath: databasePath)
+        storage = try GrdbStorage(databaseFilePath: databasePath)
+
+        // Read with `try`: a storage failure must not look like a missing creation timestamp,
+        // which would make the core overwrite the stored restore point.
+        let storedCreationTimestamp = try storage.getCreationTimestamp()
+        let sentTransfers = try storage.allSentTransfers()
+
+        snapshot = try WalletSnapshot(
+            assets: storage.getAllAssets().map { AssetInfo(asset: $0) },
+            balances: storage.getAllBalances().map { BalanceInfo(balance: $0) },
+            blockHeights: storage.getBlockHeights().map { (wallet: $0.walletHeight, daemon: $0.daemonHeight) }
+        )
 
         walletDirectoryName = "\(baseDirectoryName)/zano_core"
         let walletDirectoryUrl = try FileHandler.directoryURL(for: walletDirectoryName)
@@ -30,8 +48,9 @@ public class Kit {
         let workingDir = walletDirectoryUrl.path
 
         let logger = logger ?? Logger(minLogLevel: .verbose)
+        self.logger = logger
 
-        zanoCore = ZanoCore(
+        zanoCore = try ZanoCore(
             wallet: wallet,
             walletPath: walletPath,
             workingDir: workingDir,
@@ -41,16 +60,21 @@ public class Kit {
             reachabilityManager: reachabilityManager,
             logger: logger,
             zanoCoreLogLevel: zanoCoreLogLevel,
-            storedCreationTimestamp: storage.getCreationTimestamp(),
+            storedCreationTimestamp: storedCreationTimestamp,
             pinnedAssetIds: pinnedAssetIds ?? (networkType == .mainnet ? GlobalWhitelistAssetIds : []),
             onFirstRestore: { [weak storage] timestamp in
-                storage?.saveCreationTimestamp(timestamp)
+                do {
+                    try storage?.saveCreationTimestamp(timestamp)
+                } catch {
+                    // The next launch treats the wallet as restored for the first time again.
+                    logger.storageError(error, context: "creationTimestamp")
+                }
             }
         )
 
         // Restore in-memory sent transfer map from persisted GRDB records
-        zanoCore.sentTransfersMap = Dictionary(uniqueKeysWithValues: storage.allSentTransfers().map {
-            ($0.txHash, ZanoCore.SendResult(txHash: $0.txHash, assetId: $0.assetId, amount: UInt64(bitPattern: $0.amount), address: $0.address))
+        zanoCore.setSentTransfers(sentTransfers.map {
+            ZanoCore.SendResult(txHash: $0.txHash, assetId: $0.assetId, amount: UInt64(bitPattern: $0.amount), address: $0.address)
         })
 
         zanoCore.delegate = self
@@ -69,20 +93,33 @@ public class Kit {
         }
     }
 
+    // Storage failures at runtime are logged only: the snapshot keeps the values correct in
+    // memory, and a later write brings the storage up to date.
+    @discardableResult
+    private func store(_ context: String, _ body: () throws -> Void) -> Bool {
+        do {
+            try body()
+            return true
+        } catch {
+            logger.storageError(error, context: context)
+            return false
+        }
+    }
+
     // MARK: - Public Properties
 
     public var lastBlockInfo: UInt64 {
         if let heights = zanoCore.blockHeights {
             return heights.0
         }
-        return storage.getBlockHeights()?.walletHeight ?? 0
+        return snapshot.blockHeights?.wallet ?? 0
     }
 
     public var daemonBlockHeight: UInt64 {
         if let heights = zanoCore.blockHeights {
             return heights.1
         }
-        return storage.getBlockHeights()?.daemonHeight ?? 0
+        return snapshot.blockHeights?.daemon ?? 0
     }
 
     public var walletState: WalletState {
@@ -100,43 +137,52 @@ public class Kit {
             info.append(("Wallet Height", heights.0))
             info.append(("Daemon Height", heights.1))
         }
-        info.append(("Node", zanoCore.daemonAddress))
+        info.append(("Node", redactedAddress(zanoCore.daemonAddress)))
         return info
     }
 
     // MARK: - Assets
 
     public var assets: [AssetInfo] {
-        storage.getAllAssets().map { AssetInfo(asset: $0) }
+        snapshot.assets
     }
 
     public func asset(byId assetId: String) -> AssetInfo? {
-        storage.getAsset(byId: assetId).map { AssetInfo(asset: $0) }
+        snapshot.assets.first { $0.assetId == assetId }
     }
 
     // MARK: - Balances
 
     public var balances: [BalanceInfo] {
-        storage.getAllBalances().map { BalanceInfo(balance: $0) }
+        snapshot.balances
     }
 
     public func balance(forAssetId assetId: String) -> BalanceInfo? {
-        storage.getBalance(forAssetId: assetId).map { BalanceInfo(balance: $0) }
+        snapshot.balances.first { $0.assetId == assetId }
     }
 
     public var nativeBalance: BalanceInfo {
+        // 0 only when the wallet has never reported a native balance.
         balance(forAssetId: ZanoAssetId) ?? BalanceInfo(assetId: ZanoAssetId, total: 0, unlocked: 0)
     }
 
     // MARK: - Transactions
 
     public func transactions(assetId: String? = nil, fromHash: String? = nil, descending: Bool = true, type: TransactionFilterType? = nil, limit: Int? = nil) -> [TransactionInfo] {
-        var fromTimestamp: Int?
-        if let fromHash {
-            fromTimestamp = storage.transaction(byHash: fromHash)?.timestamp
+        do {
+            return try fetchTransactions(assetId: assetId, fromHash: fromHash, descending: descending, type: type, limit: limit)
+        } catch {
+            logger.storageError(error, context: "transactions")
+            return []
         }
+    }
 
-        return storage.transactions(assetId: assetId, fromTimestamp: fromTimestamp, descending: descending, type: type, limit: limit)
+    /// Same as `transactions(assetId:fromHash:descending:type:limit:)`, but reports a storage
+    /// failure instead of returning an empty list or restarting from the first page.
+    public func fetchTransactions(assetId: String? = nil, fromHash: String? = nil, descending: Bool = true, type: TransactionFilterType? = nil, limit: Int? = nil) throws -> [TransactionInfo] {
+        let fromTimestamp = try fromHash.flatMap { try storage.transaction(byHash: $0)?.timestamp }
+
+        return try storage.transactions(assetId: assetId, fromTimestamp: fromTimestamp, descending: descending, type: type, limit: limit)
             .map { TransactionInfo(transaction: $0) }
     }
 
@@ -145,6 +191,9 @@ public class Kit {
     private func _start() {
         guard !started else { return }
         started = true
+
+        // Only here, after the guard: a start of a running kit must not replace its state.
+        zanoCore.setConnectingState(waiting: false)
 
         var kitState = KitManager.shared.checkAndGetInitialState(kitId: kitId)
 
@@ -157,20 +206,40 @@ public class Kit {
         if kitState == .running {
             zanoCore.setConnectingState(waiting: false)
             do {
-                try zanoCore.start()
+                try startCore()
             } catch {
-                if let coreError = error as? ZanoCoreError, case .restoreHeightDontMatch = coreError {
-                    do {
-                        try FileHandler.remove(for: walletDirectoryName)
-                        _ = try FileHandler.directoryURL(for: walletDirectoryName)
-                        storage.clearStorage()
-                        zanoCore.sentTransfersMap = [:]
-                        try zanoCore.start()
-                    } catch {
-                        print(error)
-                    }
-                }
+                logger.storageError(error, context: "start")
+                zanoCore.setStartError(error)
             }
+        }
+    }
+
+    private func startCore() throws {
+        do {
+            try zanoCore.start()
+        } catch ZanoCoreError.restoreHeightDontMatch {
+            // Without the seed the wallet cannot be restored: keep everything.
+            guard zanoCore.canRestore else {
+                throw ZanoCoreError.seedRequired
+            }
+
+            // Storage goes first: if it cannot be cleared, the native files stay and nothing is lost.
+            try storage.clearStorage()
+            snapshot.reset()
+            zanoCore.setSentTransfers([])
+            zanoCore.invalidateCache()
+
+            try FileHandler.remove(for: walletDirectoryName)
+            _ = try FileHandler.directoryURL(for: walletDirectoryName)
+
+            // Only now that the files are gone: while they exist, the old timestamp keeps the
+            // mismatch detected. Without a stored value the restore's own timestamp is adopted,
+            // also on the next launch if saving it fails.
+            store("resetWallet.creationTimestamp") {
+                try storage.deleteCreationTimestamp()
+            }
+
+            try zanoCore.start()
         }
     }
 
@@ -188,7 +257,6 @@ public class Kit {
     }
 
     public func start() {
-        zanoCore.setConnectingState(waiting: false)
         lifecycleQueue.async { [weak self] in
             self?._start()
         }
@@ -206,7 +274,12 @@ public class Kit {
                   started,
                   KitManager.shared.isRunning(kitId: kitId) else { return }
 
-            zanoCore.refresh()
+            if case .notSynced(error: .startError) = zanoCore.state {
+                // The wallet did not open, so there is nothing to refresh: try to open it again.
+                _restart()
+            } else {
+                zanoCore.refresh()
+            }
         }
     }
 
@@ -220,12 +293,13 @@ public class Kit {
 
     @discardableResult
     public func send(to address: String, assetId: String = ZanoAssetId, amount: SendAmount, priority: SendPriority = .default, memo: String?) throws -> String {
-        let fee = estimateFee(priority: priority)
+        // The real fee, never the fallback of `estimateFee`: waits for a library start or stop.
+        let fee = try ZanoWalletAPI.estimateFee(priority: UInt64(priority.rawValue))
         let amountValue: UInt64
 
         switch amount {
-        case let .value(value):
-            amountValue = UInt64(value)
+        case .value:
+            amountValue = try amount.resolvedValue()
         case .all:
             // For send all, use unlocked balance
             guard let balance = zanoCore.getBalance(forAssetId: assetId) else {
@@ -233,7 +307,7 @@ public class Kit {
             }
             if assetId == ZanoAssetId {
                 // For native ZANO, subtract fee from balance (fee is paid in ZANO)
-                if balance.unlocked <= Int64(fee) {
+                if balance.unlocked <= Int64(clamping: fee) {
                     throw ZanoCoreError.insufficientFunds("0")
                 }
                 amountValue = UInt64(balance.unlocked) - fee
@@ -247,12 +321,25 @@ public class Kit {
         }
 
         let result = try zanoCore.send(to: address, assetId: assetId, amount: amountValue, fee: fee, comment: memo)
-        storage.saveSentTransfer(SentTransfer(txHash: result.txHash, assetId: result.assetId, amount: Int64(bitPattern: result.amount), address: result.address))
+        // The transaction is already sent, so this must not fail the send.
+        store("saveSentTransfer") {
+            try storage.saveSentTransfer(SentTransfer(txHash: result.txHash, assetId: result.assetId, amount: Int64(bitPattern: result.amount), address: result.address))
+        }
         return result.txHash
     }
 
+    /// The fee `send` charges. When the library cannot report it, or is busy starting or stopping
+    /// (this never waits), returns the core's default fee (TX_DEFAULT_FEE, 0.01 ZANO), which is
+    /// what the library reports for every priority today; `send` then reads the fee itself,
+    /// waiting if needed, and fails instead of using a fallback.
     public func estimateFee(priority: SendPriority = .default) -> UInt64 {
-        ZanoWalletAPI.estimateFee(priority: UInt64(priority.rawValue))
+        do {
+            // Never waits for init2 or deinit: called from the UI.
+            return try ZanoWalletAPI.estimateFeeIfFree(priority: UInt64(priority.rawValue)) ?? ZanoWalletAPI.defaultFee
+        } catch {
+            logger.nativeError(error, context: "estimateFee")
+            return ZanoWalletAPI.defaultFee
+        }
     }
 
     // MARK: - Asset Whitelist
@@ -299,9 +386,13 @@ extension Kit: ZanoCoreDelegate {
                 metaInfo: asset.metaInfo
             )
         }
-        storage.update(assets: assetRecords)
-
         let assetInfos = assetRecords.map { AssetInfo(asset: $0) }
+        snapshot.update(assets: assetInfos)
+
+        if !store("assets", { try storage.update(assets: assetRecords) }) {
+            zanoCore.invalidateCache()
+        }
+
         delegate?.assetsDidChange(assets: assetInfos)
     }
 
@@ -315,9 +406,13 @@ extension Kit: ZanoCoreDelegate {
                 awaitingOut: balance.awaitingOut
             )
         }
-        storage.update(balances: balanceRecords)
-
         let balanceInfos = balanceRecords.map { BalanceInfo(balance: $0) }
+        snapshot.update(balances: balanceInfos)
+
+        if !store("balances", { try storage.update(balances: balanceRecords) }) {
+            zanoCore.invalidateCache()
+        }
+
         delegate?.balancesDidChange(balances: balanceInfos)
     }
 
@@ -338,13 +433,19 @@ extension Kit: ZanoCoreDelegate {
             )
         }
 
-        storage.update(transactions: transactionRecords)
+        if !store("transactions", { try storage.update(transactions: transactionRecords) }) {
+            zanoCore.invalidateCache()
+        }
 
         let transactionInfos = transactionRecords.map { TransactionInfo(transaction: $0) }
         delegate?.transactionsDidChange(transactions: transactionInfos)
     }
 
     func walletStateDidChange(state: WalletState) {
+        if let (walletHeight, daemonHeight) = zanoCore.blockHeights {
+            snapshot.update(blockHeights: (wallet: walletHeight, daemon: daemonHeight))
+        }
+
         delegate?.walletStateDidChange(state: state)
     }
 }
@@ -356,8 +457,8 @@ public extension Kit {
         try FileHandler.removeAll(except: excludedFiles)
     }
 
-    static func isValid(address: String, networkType _: NetworkType) -> Bool {
-        ZanoCore.isValid(address: address)
+    static func isValid(address: String, networkType: NetworkType) -> Bool {
+        ZanoCore.isValid(address: address, networkType: networkType)
     }
 
     static func address(wallet: ZanoWallet) throws -> String {
@@ -368,8 +469,10 @@ public extension Kit {
     /// Backed by plain_wallet::get_version(), which returns a compile-time constant, so this is
     /// safe to call before any wallet exists.
     static var coreVersion: String {
-        // ZANO_PlainWallet_getVersion() returns a heap buffer; stringFromCString frees it.
-        stringFromCString(ZANO_PlainWallet_getVersion()) ?? "unknown"
+        // ZANO_PlainWallet_getVersion() returns a heap buffer; nativeString frees it.
+        // Never waits for init2 or deinit: "unknown" while the library is busy.
+        let version = try? ZanoWalletAPI.lockedIfFree { try nativeString { ZANO_PlainWallet_getVersion() } }
+        return (version ?? nil) ?? "unknown"
     }
 }
 
@@ -379,6 +482,17 @@ public enum ZanoKitError: Error {
     case invalidWalletId
     case invalidSeed
     case notImplemented
+}
+
+/// Fixed texts: safe to show and to log.
+extension ZanoKitError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidWalletId: return "The wallet id is not valid"
+        case .invalidSeed: return "The wallet seed is not valid"
+        case .notImplemented: return "Not supported"
+        }
+    }
 }
 
 // MARK: - Delegate Protocol

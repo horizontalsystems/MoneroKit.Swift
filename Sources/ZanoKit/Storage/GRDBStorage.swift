@@ -2,12 +2,18 @@ import Foundation
 import GRDB
 
 class GrdbStorage {
-    var dbPool: DatabasePool
+    let dbPool: DatabasePool
 
-    init(databaseFilePath: String) {
-        dbPool = try! DatabasePool(path: databaseFilePath)
+    /// Throws when the database cannot be opened or migrated. Nothing is deleted or repaired here:
+    /// the caller decides what to do with a database that does not open.
+    init(databaseFilePath: String) throws {
+        var configuration = Configuration()
+        // The pool of a kit that is being replaced may still be closing on the same file.
+        configuration.busyMode = .timeout(1)
 
-        try? migrator.migrate(dbPool)
+        dbPool = try DatabasePool(path: databaseFilePath, configuration: configuration)
+
+        try migrator.migrate(dbPool)
     }
 
     var migrator: DatabaseMigrator {
@@ -95,8 +101,8 @@ class GrdbStorage {
 
     // MARK: - Assets
 
-    func update(assets: [Asset]) {
-        try! dbPool.write { db in
+    func update(assets: [Asset]) throws {
+        try dbPool.write { db in
             try Asset.deleteAll(db)
             for asset in assets {
                 try asset.insert(db)
@@ -104,22 +110,22 @@ class GrdbStorage {
         }
     }
 
-    func getAsset(byId assetId: String) -> Asset? {
-        try! dbPool.read { db in
+    func getAsset(byId assetId: String) throws -> Asset? {
+        try dbPool.read { db in
             try Asset.filter(Asset.Columns.assetId == assetId).fetchOne(db)
         }
     }
 
-    func getAllAssets() -> [Asset] {
-        try! dbPool.read { db in
+    func getAllAssets() throws -> [Asset] {
+        try dbPool.read { db in
             try Asset.fetchAll(db)
         }
     }
 
     // MARK: - Balances
 
-    func update(balances: [Balance]) {
-        try! dbPool.write { db in
+    func update(balances: [Balance]) throws {
+        try dbPool.write { db in
             try Balance.deleteAll(db)
             for balance in balances {
                 try balance.insert(db)
@@ -127,28 +133,28 @@ class GrdbStorage {
         }
     }
 
-    func getBalance(forAssetId assetId: String) -> Balance? {
-        try! dbPool.read { db in
+    func getBalance(forAssetId assetId: String) throws -> Balance? {
+        try dbPool.read { db in
             try Balance.filter(Balance.Columns.assetId == assetId).fetchOne(db)
         }
     }
 
-    func getAllBalances() -> [Balance] {
-        try! dbPool.read { db in
+    func getAllBalances() throws -> [Balance] {
+        try dbPool.read { db in
             try Balance.fetchAll(db)
         }
     }
 
     // MARK: - Transactions
 
-    func transaction(byHash hash: String) -> Transaction? {
-        try! dbPool.read { db in
+    func transaction(byHash hash: String) throws -> Transaction? {
+        try dbPool.read { db in
             try Transaction.filter(Transaction.Columns.hash == hash).fetchOne(db)
         }
     }
 
-    func transactions(assetId: String? = nil, fromTimestamp: Int? = nil, descending: Bool = true, type: TransactionFilterType? = nil, limit: Int? = nil) -> [Transaction] {
-        try! dbPool.read { db in
+    func transactions(assetId: String? = nil, fromTimestamp: Int? = nil, descending: Bool = true, type: TransactionFilterType? = nil, limit: Int? = nil) throws -> [Transaction] {
+        try dbPool.read { db in
             var query = Transaction.order(descending ? Transaction.Columns.timestamp.desc : Transaction.Columns.timestamp.asc)
 
             if let assetId {
@@ -171,8 +177,8 @@ class GrdbStorage {
         }
     }
 
-    func update(transactions: [Transaction]) {
-        try! dbPool.write { db in
+    func update(transactions: [Transaction]) throws {
+        try dbPool.write { db in
             try Transaction.deleteAll(db)
             for transaction in transactions {
                 try transaction.insert(db)
@@ -182,62 +188,69 @@ class GrdbStorage {
 
     // MARK: - Sent Transfers
 
-    func saveSentTransfer(_ sentTransfer: SentTransfer) {
-        try! dbPool.write { db in
+    func saveSentTransfer(_ sentTransfer: SentTransfer) throws {
+        try dbPool.write { db in
             try sentTransfer.save(db)
         }
     }
 
-    func sentTransfer(byTxHash txHash: String) -> SentTransfer? {
-        try! dbPool.read { db in
+    func sentTransfer(byTxHash txHash: String) throws -> SentTransfer? {
+        try dbPool.read { db in
             try SentTransfer.filter(SentTransfer.Columns.txHash == txHash).fetchOne(db)
         }
     }
 
-    func allSentTransfers() -> [SentTransfer] {
-        try! dbPool.read { db in
+    func allSentTransfers() throws -> [SentTransfer] {
+        try dbPool.read { db in
             try SentTransfer.fetchAll(db)
         }
     }
 
     // MARK: - Block Heights
 
-    func update(blockHeights: BlockHeights) {
-        try! dbPool.write { db in
+    func update(blockHeights: BlockHeights) throws {
+        try dbPool.write { db in
             try BlockHeights.deleteAll(db)
             try blockHeights.insert(db)
         }
     }
 
-    func getBlockHeights() -> BlockHeights? {
-        try! dbPool.read { db in
+    func getBlockHeights() throws -> BlockHeights? {
+        try dbPool.read { db in
             try BlockHeights.fetchOne(db)
         }
     }
 
-    func clearStorage() {
-        try! dbPool.write { db in
+    func clearStorage() throws {
+        try dbPool.write { db in
             try Asset.deleteAll(db)
             try Balance.deleteAll(db)
             try Transaction.deleteAll(db)
             try BlockHeights.deleteAll(db)
             try SentTransfer.deleteAll(db)
-            try WalletInfo.deleteAll(db)
+            // WalletInfo stays until the files are removed (see Kit.startCore): if they cannot
+            // be, the next start still detects the mismatch and resets again.
         }
     }
 
     // MARK: - Wallet Info
 
-    func saveCreationTimestamp(_ timestamp: UInt64) {
-        try! dbPool.write { db in
+    func saveCreationTimestamp(_ timestamp: UInt64) throws {
+        try dbPool.write { db in
             let info = WalletInfo(creationTimestamp: timestamp)
             try info.save(db)
         }
     }
 
-    func getCreationTimestamp() -> UInt64? {
-        try! dbPool.read { db in
-            try WalletInfo.fetchOne(db)?.creationTimestamp
+    func deleteCreationTimestamp() throws {
+        _ = try dbPool.write { db in
+            try WalletInfo.deleteAll(db)
+        }
+    }
+
+    func getCreationTimestamp() throws -> UInt64? {
+        try dbPool.read { db in
+            try WalletInfo.fetchOne(db)?.creationTimestamp()
         }
     }
 }

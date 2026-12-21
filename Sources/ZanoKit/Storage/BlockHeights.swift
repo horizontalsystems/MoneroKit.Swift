@@ -7,8 +7,8 @@ class BlockHeights: Record {
     var walletHeight: UInt64
 
     init(daemonHeight: UInt64, walletHeight: UInt64) {
-        self.daemonHeight = daemonHeight
-        self.walletHeight = walletHeight
+        self.daemonHeight = daemonHeight.clampedForStorage
+        self.walletHeight = walletHeight.clampedForStorage
 
         super.init()
     }
@@ -24,9 +24,9 @@ class BlockHeights: Record {
     }
 
     required init(row: Row) throws {
-        id = row[Columns.id]
-        daemonHeight = row[Columns.daemonHeight]
-        walletHeight = row[Columns.walletHeight]
+        id = try row.string(Columns.id)
+        daemonHeight = try row.uint64(Columns.daemonHeight)
+        walletHeight = try row.uint64(Columns.walletHeight)
 
         try super.init(row: row)
     }
