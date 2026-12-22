@@ -40,6 +40,11 @@ class MoneroCore {
     // as the stored one, so that any other value, a real zero included, is reported. Only
     // touched on walletQueue.
     private var lastAccounts: [AccountInfo]?
+
+    // Outputs of confirmed self-sends that have no destinations, by SelfSendOutputs.key. Reading
+    // the outputs is slow on a wallet with many of them, so once a transaction is final they are
+    // read only once. Only touched on walletQueue.
+    private var selfSendOutputs: [String: [Transaction.Output]] = [:]
     private var lastBalance: (account: UInt32, balance: Balance)?
 
     private func publish(accounts: [AccountInfo]) {
@@ -377,6 +382,19 @@ class MoneroCore {
             var note = try nativeString { MONERO_Wallet_getUserNote(walletPointer, hash) }
             if let _note = note, _note.isEmpty { note = nil }
 
+            // The destinations, without the change. Only the wallet that sent the transaction
+            // has them: they are empty after a restore from seed.
+            var transfers: [Transaction.Transfer] = []
+            if direction == .out {
+                let transfersCount = try max(0, nativeCall { MONERO_TransactionInfo_transfers_count(txInfoPtr) })
+                for j in 0 ..< transfersCount {
+                    try transfers.append(Transaction.Transfer(
+                        amount: nativeCall { MONERO_TransactionInfo_transfers_amount(txInfoPtr, j) },
+                        address: nativeString { MONERO_TransactionInfo_transfers_address(txInfoPtr, j) } ?? ""
+                    ))
+                }
+            }
+
             let transaction = try Transaction(
                 direction: direction,
                 isPending: nativeCall { MONERO_TransactionInfo_isPending(txInfoPtr) },
@@ -389,13 +407,16 @@ class MoneroCore {
                 confirmations: nativeCall { MONERO_TransactionInfo_confirmations(txInfoPtr) },
                 hash: hash,
                 timestamp: Int(clamping: nativeCall { MONERO_TransactionInfo_timestamp(txInfoPtr) }),
-                note: note
+                note: note,
+                transfers: transfers
             )
 
             // All accounts' transactions are kept; scoping to the active account happens
             // at query time in storage.
             fetchedTransactions.append(transaction)
         }
+
+        attachSelfSendOutputs(to: &fetchedTransactions, walletPointer: walletPointer)
 
         let transactions = fetchedTransactions.sorted(by: { $0.timestamp > $1.timestamp })
         globalEventQueue.async { [weak self] in
@@ -421,6 +442,41 @@ class MoneroCore {
             let walletHeight = stateManager.walletHeight
             let height = walletHeight < biggestConfirmations ? walletHeight : walletHeight - biggestConfirmations
             walletListener.setLockedBalanceHeight(height: height)
+        }
+    }
+
+    /// Attaches the outputs that the amount of a self-send without destinations is worked out
+    /// from (SelfSendOutputs.attach, OutgoingTransaction.resolve). Runs on walletQueue.
+    private func attachSelfSendOutputs(to transactions: inout [Transaction], walletPointer: UnsafeMutableRawPointer) {
+        let error = SelfSendOutputs.attach(to: &transactions, cache: &selfSendOutputs) { hashes in
+            var coins: [SelfSendOutputs.Coin] = []
+
+            guard let coinsPtr = try nativeCall({ MONERO_Wallet_coins(walletPointer) }) else {
+                throw MoneroCoreError.walletStatusError("Outputs are not available")
+            }
+            try nativeCall { MONERO_Coins_refresh(coinsPtr) }
+            let count = try max(0, nativeCall { MONERO_Coins_count(coinsPtr) })
+
+            for i in 0 ..< count {
+                guard let coinPtr = try nativeCall({ MONERO_Coins_coin(coinsPtr, i) }),
+                      let hash = try nativeString({ MONERO_CoinsInfo_hash(coinPtr) }), hashes.contains(hash)
+                else { continue }
+
+                try coins.append(SelfSendOutputs.Coin(
+                    txHash: hash,
+                    accountIndex: nativeCall { MONERO_CoinsInfo_subaddrAccount(coinPtr) },
+                    output: Transaction.Output(
+                        subaddressIndex: nativeCall { MONERO_CoinsInfo_subaddrIndex(coinPtr) },
+                        amount: nativeCall { MONERO_CoinsInfo_amount(coinPtr) }
+                    )
+                ))
+            }
+
+            return coins
+        }
+
+        if let error {
+            logger?.nativeError(error, context: "selfSendOutputs")
         }
     }
 
@@ -950,6 +1006,20 @@ class MoneroCore {
         let hash: String
         let timestamp: Int
         let note: String?
+        let transfers: [Transfer]
+        // Set only for a confirmed outgoing entry with amount 0 and no transfers: the outputs
+        // the transaction created in its own account, the change included.
+        var ownOutputs: [Output] = []
+
+        struct Transfer: Equatable {
+            let amount: UInt64
+            let address: String
+        }
+
+        struct Output: Equatable {
+            let subaddressIndex: UInt32
+            let amount: UInt64
+        }
     }
 
     struct SubAddress {

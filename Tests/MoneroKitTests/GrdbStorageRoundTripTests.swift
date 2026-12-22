@@ -54,6 +54,37 @@ final class GrdbStorageRoundTripTests: XCTestCase {
         XCTAssertEqual(stored.accountIndex, 2)
     }
 
+    // A transfer to self is one row, listed under both filters.
+    func testSentToSelfIsListedAsIncomingAndOutgoing() throws {
+        func make(_ hash: String, _ type: TransactionType, amount: Int64, timestamp: Int) -> Transaction {
+            Transaction(hash: hash, type: type, blockHeight: 10, amount: amount, fee: 20, isPending: false, isFailed: false, timestamp: timestamp, note: nil, recipientAddress: "address", accountIndex: 2)
+        }
+        try storage.update(transactions: [
+            make("in", .incoming, amount: 5, timestamp: 3),
+            make("self", .sentToSelf, amount: 700, timestamp: 2),
+            make("out", .outgoing, amount: 9, timestamp: 1),
+        ])
+
+        func hashes(_ type: TransactionFilterType?) throws -> [String] {
+            try storage.transactions(fromTimestamp: nil, descending: true, type: type, limit: nil, accountIndex: 2).map(\.hash)
+        }
+        XCTAssertEqual(try hashes(nil), ["in", "self", "out"])
+        XCTAssertEqual(try hashes(.incoming), ["in", "self"])
+        XCTAssertEqual(try hashes(.outgoing), ["self", "out"])
+
+        let stored = try XCTUnwrap(storage.transaction(byHash: "self"))
+        XCTAssertEqual(stored.type, .sentToSelf)
+        XCTAssertEqual(stored.amount, 700)
+        XCTAssertEqual(stored.fee, 20)
+        XCTAssertEqual(stored.recipientAddress, "address")
+        XCTAssertEqual(TransactionInfo(transaction: stored).type, .sentToSelf)
+
+        // Only the transfers to self with a known amount, of all accounts.
+        XCTAssertEqual(try storage.selfSendTransactions().map(\.hash), ["self"])
+        try storage.update(transactions: [make("self", .sentToSelf, amount: 0, timestamp: 2), make("out", .outgoing, amount: 9, timestamp: 1)])
+        XCTAssertTrue(try storage.selfSendTransactions().isEmpty)
+    }
+
     func testValuesAboveInt64MaxAreClamped() throws {
         try storage.update(transactions: [transaction(blockHeight: .max, fee: .max)])
         try storage.update(balance: Balance(all: .max, unlocked: .max))

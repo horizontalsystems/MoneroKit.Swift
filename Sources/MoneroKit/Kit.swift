@@ -602,28 +602,14 @@ extension Kit: MoneroCoreDelegate {
     }
 
     func transactionsDidChange(transactions: [MoneroCore.Transaction]) {
-        let transactionRecords = transactions.map { transaction in
-            let type = transaction.direction == .in ? TransactionType.incoming : .outgoing
-            var recipientAddress: String? = nil
+        var storedSelfSends: [Transaction] = []
+        store("selfSendTransactions") { storedSelfSends = try storage.selfSendTransactions() }
 
-            if type == .incoming, let subAddressIndex = transaction.subaddrIndices.first {
-                recipientAddress = snapshot.address(index: subAddressIndex, accountIndex: Int(transaction.subaddrAccount))
-            }
-
-            return Transaction(
-                hash: transaction.hash,
-                type: type,
-                blockHeight: transaction.blockHeight,
-                amount: transaction.amount,
-                fee: transaction.fee,
-                isPending: transaction.isPending,
-                isFailed: transaction.isFailed,
-                timestamp: transaction.timestamp,
-                note: transaction.note,
-                recipientAddress: recipientAddress,
-                accountIndex: Int(transaction.subaddrAccount)
-            )
-        }
+        let transactionRecords = TransactionRecords.make(
+            from: transactions,
+            addresses: { snapshot.addresses(accountIndex: $0) },
+            stored: storedSelfSends
+        )
 
         store("transactions") { try storage.update(transactions: transactionRecords) }
 

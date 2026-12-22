@@ -208,6 +208,15 @@ class GrdbStorage {
         }
     }
 
+    /// The transfers to self, of all accounts, whose amount is known.
+    func selfSendTransactions() throws -> [Transaction] {
+        try dbPool.read { db in
+            try Transaction
+                .filter(Transaction.Columns.type == TransactionType.sentToSelf && Transaction.Columns.amount > 0)
+                .fetchAll(db)
+        }
+    }
+
     func update(transactions: [Transaction]) throws {
         try dbPool.write { db in
             try Transaction.deleteAll(db)
