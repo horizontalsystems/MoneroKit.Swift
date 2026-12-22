@@ -505,25 +505,73 @@ public class Kit {
         try moneroCore.unspentOutputs()
     }
 
+    /// Builds and signs the transaction now and keeps it, so that the screen that confirms a send
+    /// shows the fee and the amount of the transaction that will go out, and `commit` only has
+    /// to broadcast it.
+    ///
+    /// The kit keeps one prepared transaction: a new `prepareSend` (even one that fails) or a
+    /// `send` ends the previous one, and so do `discard`, `stop` and a restart of the wallet.
+    /// Call `discard` when it will not be committed; one that is never committed or discarded is
+    /// freed when the wallet closes.
+    ///
+    /// Throws what `send` throws for a transaction that cannot be built
+    /// (`MoneroCoreError.walletNotInitialized`, `.insufficientFunds`, `.invalidSelectedInputs`,
+    /// `.transactionSendFailed`, `.nativeException`).
+    ///
+    /// Talks to the node (seconds) and waits for the wallet queue: do not call on the main thread.
+    public func prepareSend(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String? = nil, selectedKeyImages: [String]? = nil) throws -> PreparedSend {
+        try moneroCore.prepare(to: address, amount: amount, priority: priority, memo: memo, selectedKeyImages: selectedKeyImages)
+    }
+
+    /// Broadcasts the transaction built by `prepareSend`, as it was built, and returns its
+    /// transaction hashes.
+    ///
+    /// Safe to call again with the same handle: a transaction that was sent returns the same
+    /// hashes without being broadcast again, and one whose commit had an unclear outcome is
+    /// broadcast again as the very same transaction, which cannot pay twice.
+    ///
+    /// - `PreparedSendError` with `nothingWasSent == true` (`.superseded`, `.discarded`,
+    ///   `.walletClosed`, `.expired`, `.fundsChanged`, `.chainReorganized`, `.nodeUnreachable`):
+    ///   this transaction was never broadcast. Prepare again and show the new fee and amount;
+    ///   after `.nodeUnreachable` the handle is still valid and can be committed again.
+    /// - `PreparedSendError` with `nothingWasSent == false` (`.inputsAlreadySpent`,
+    ///   `.rejectedByNode`, `.outcomeUnknown`): the handle is gone, and a payment may exist.
+    ///   Check the transactions before anything is prepared again.
+    /// - `MoneroCoreError.transactionCommitFailed`: the transaction may have been sent (the
+    ///   same as for `send`). The handle is kept: `commit` with it tries the same transaction
+    ///   again. Do not prepare a new one before checking the transactions.
+    ///
+    /// Waits for the wallet queue and the network: do not call on the main thread.
+    @discardableResult public func commit(_ prepared: PreparedSend) throws -> [String] {
+        try moneroCore.commit(prepared: prepared, beforeCommit: savePrivateTxData)
+    }
+
+    /// Frees a prepared transaction that will not be committed. Returns at once and does nothing
+    /// for one that has already ended.
+    public func discard(_ prepared: PreparedSend) {
+        moneroCore.discard(prepared: prepared)
+    }
+
+    /// Builds and broadcasts in one step. Ends the transaction prepared by `prepareSend`, if any.
     /// Waits for the wallet queue and the network: do not call on the main thread.
     @discardableResult public func send(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String?, selectedKeyImages: [String]? = nil) throws -> [String] {
-        let result = try moneroCore.send(to: address, amount: amount, priority: priority, memo: memo, selectedKeyImages: selectedKeyImages) { [self] pending in
-            // Before the commit: a commit that fails after the relay still leaves the payment
-            // proof. A row of a transaction that never went out is harmless (keyed by hash), and
-            // a failed write must not stop the send.
-            // One write for all transactions of a split send, retried once; if it still fails,
-            // one write per row, so a single bad row does not lose the proofs of the others.
-            let rows = zip(pending.txHashes, pending.txKeys).map { PrivateTxData(txHash: $0, txKey: $1, recipientAddress: pending.recipientAddress) }
-            if !store("savePrivateTxData", { try storage.savePrivateTxData(rows) }),
-               !store("savePrivateTxData.retry", { try storage.savePrivateTxData(rows) })
-            {
-                for row in rows {
-                    store("savePrivateTxData.row") { try storage.savePrivateTxData([row]) }
-                }
+        try moneroCore.send(to: address, amount: amount, priority: priority, memo: memo, selectedKeyImages: selectedKeyImages, beforeCommit: savePrivateTxData)
+    }
+
+    // Before the commit: a commit that fails after the relay still leaves the payment
+    // proof. A row of a transaction that never went out is harmless (keyed by hash), and
+    // a failed write must not stop the send.
+    // One write for all transactions of a split send, retried once; if it still fails,
+    // one write per row, so a single bad row does not lose the proofs of the others.
+    private func savePrivateTxData(pending: MoneroCore.SendResult) {
+        let rows = zip(pending.txHashes, pending.txKeys).map { PrivateTxData(txHash: $0, txKey: $1, recipientAddress: pending.recipientAddress) }
+        if !store("savePrivateTxData", { try storage.savePrivateTxData(rows) }),
+           !store("savePrivateTxData.retry", { try storage.savePrivateTxData(rows) })
+        {
+            for row in rows {
+                store("savePrivateTxData.row") { try storage.savePrivateTxData([row]) }
             }
         }
-
-        return result.txHashes
     }
 
     /// Waits for the wallet queue, which a refresh can hold for seconds: do not call on the main

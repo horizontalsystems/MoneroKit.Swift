@@ -47,6 +47,10 @@ class MoneroCore {
     private var selfSendOutputs: [String: [Transaction.Output]] = [:]
     private var lastBalance: (account: UInt32, balance: Balance)?
 
+    // The one transaction that is built and waits for its commit. Only touched on walletQueue.
+    private var preparedSends = PreparedSendSlot<BuiltTransaction>()
+    private let sendGate = SendPriorityGate()
+
     private func publish(accounts: [AccountInfo]) {
         guard lastAccounts != accounts else { return }
         lastAccounts = accounts
@@ -483,6 +487,11 @@ class MoneroCore {
     private func stopCore() {
         let wp: UnsafeMutableRawPointer? = walletQueue.sync {
             let wp = walletPointer
+
+            // The prepared transaction refers to the wallet: it is freed before the wallet is
+            // closed, and its handle is unusable from here on.
+            end(preparedSends.close())
+
             walletPointer = nil
             return wp
         }
@@ -656,14 +665,33 @@ class MoneroCore {
         }
     }
 
+    /// Reads balance, addresses, transactions and accounts, then stores the wallet file.
+    ///
+    /// A send that waits for walletQueue goes first: a refresh that finds one waiting queues
+    /// itself again behind it, before it starts and again before the store (which waits for the
+    /// background refresh thread and writes the whole wallet cache). Nothing is skipped, the
+    /// refresh that runs after the send reads and stores everything. The store that follows a
+    /// broadcast is not left to this: see `storeAfterCommit`.
     func refresh() {
         walletQueue.async { [weak self] in
             guard let self, let walletPtr = walletPointer else { return }
+
+            if sendGate.isSendWaiting {
+                refresh()
+                return
+            }
+
             let account = account
             attempt("updateBalance") { try self.updateBalance(walletPointer: walletPtr, account: account) }
             attempt("updateSubaddresses") { try self.updateSubaddresses(walletPointer: walletPtr, account: account) }
             attempt("updateTransactions") { try self.updateTransactions(walletPointer: walletPtr) }
             attempt("updateAccounts") { try self.updateAccounts(walletPointer: walletPtr) }
+
+            if sendGate.isSendWaiting {
+                refresh()
+                return
+            }
+
             storeWallet(walletPointer: walletPtr)
             retryListenerIfAllowed(walletPointer: walletPtr)
         }
@@ -837,35 +865,125 @@ class MoneroCore {
         return selectedSum
     }
 
-    // Serialized on walletQueue: coin/history refreshes must not run concurrently with a
-    // polling refresh, and the pointer read must not race stopCore, which nils it under
-    // the same queue before closing the wallet.
-    /// `beforeCommit` gets the transaction ids and keys before the commit, so that a send that
-    /// fails ambiguously still keeps its payment proof. It runs on walletQueue.
-    func send(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String? = nil, selectedKeyImages: [String]? = nil, beforeCommit: (SendResult) -> Void) throws -> SendResult {
-        try walletQueue.sync {
-            try _send(to: address, amount: amount, priority: priority, memo: memo, selectedKeyImages: selectedKeyImages, beforeCommit: beforeCommit)
+    // MARK: - Sending
+
+    /// A built transaction that waits for its commit. Created, used and freed on walletQueue.
+    private struct BuiltTransaction {
+        let pointer: UnsafeMutableRawPointer
+        /// The wallet that built it: it is freed through this wallet, before the wallet is closed.
+        let walletPointer: UnsafeMutableRawPointer
+        let account: UInt32
+        let result: SendResult
+        let memo: String?
+        let transactionCount: Int
+        let snapshot: PreparedSendFreshness.Snapshot
+    }
+
+    // iOS never sets a proxy (initDaemon); the reconnect below must pass the same one.
+    private static let daemonProxy = ""
+
+    /// Runs a send step on walletQueue, ahead of the refreshes queued there (see `refresh`), and
+    /// logs how long it waited for the queue.
+    private func sendSync<T>(_ step: String, _ body: () throws -> T) rethrows -> T {
+        let enqueued = PreparedSendFreshness.now()
+        sendGate.enter()
+
+        return try walletQueue.sync {
+            sendGate.leave()
+            logger?.info("Send timing: \(step) queue wait \(elapsedMilliseconds(since: enqueued)) ms")
+            return try body()
         }
     }
 
-    private func _send(to address: String, amount: SendAmount, priority: SendPriority, memo: String?, selectedKeyImages: [String]?, beforeCommit: (SendResult) -> Void) throws -> SendResult {
+    // Must run on walletQueue, with the wallet that created the transaction still open.
+    private func dispose(transaction: UnsafeMutableRawPointer, walletPointer: UnsafeMutableRawPointer) {
+        attempt("disposeTransaction") {
+            try nativeCall { MONERO_Wallet_disposeTransaction(walletPointer, transaction) }
+        }
+    }
+
+    private func freshnessSnapshot(walletPointer: UnsafeMutableRawPointer, account: UInt32) throws -> PreparedSendFreshness.Snapshot {
+        try PreparedSendFreshness.Snapshot(
+            unlockedBalance: nativeCall { MONERO_Wallet_unlockedBalance(walletPointer, account) },
+            walletHeight: nativeCall { MONERO_Wallet_blockChainHeight(walletPointer) },
+            time: PreparedSendFreshness.now()
+        )
+    }
+
+    /// Builds and signs the transaction and keeps it for `commit(prepared:)`. It replaces the
+    /// transaction prepared before, which ends here even when this build fails.
+    func prepare(to address: String, amount: SendAmount, priority: SendPriority, memo: String?, selectedKeyImages: [String]?) throws -> PreparedSend {
+        try sendSync("prepare") {
+            try _prepare(to: address, amount: amount, priority: priority, memo: memo, selectedKeyImages: selectedKeyImages)
+        }
+    }
+
+    /// Broadcasts the transaction built by `prepare`, without building it again.
+    /// `beforeCommit` gets the transaction ids and keys before the commit, so that a send that
+    /// fails ambiguously still keeps its payment proof. It runs on walletQueue.
+    func commit(prepared: PreparedSend, beforeCommit: (SendResult) -> Void) throws -> [String] {
+        try sendSync("commit") {
+            try _commit(id: prepared.id, oneStep: false, beforeCommit: beforeCommit)
+        }
+    }
+
+    /// Frees the prepared transaction. Does not wait for the wallet queue.
+    func discard(prepared: PreparedSend) {
+        walletQueue.async { [weak self] in
+            guard let self else { return }
+            end(preparedSends.discard(id: prepared.id))
+        }
+    }
+
+    /// Build and commit in one step on walletQueue, so nothing can come between them.
+    func send(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String? = nil, selectedKeyImages: [String]? = nil, beforeCommit: (SendResult) -> Void) throws -> [String] {
+        try sendSync("send") {
+            let prepared = try _prepare(to: address, amount: amount, priority: priority, memo: memo, selectedKeyImages: selectedKeyImages)
+
+            // The build turns the background refresh on again when it is done, and the commit
+            // would then wait for that refresh's node request. The commit comes right away here,
+            // so the refresh stays off until the commit turns it on again.
+            if let walletPtr = walletPointer {
+                attempt("pauseRefresh") {
+                    try nativeCall { MONERO_Wallet_pauseRefresh(walletPtr) }
+                }
+            }
+            defer {
+                // For the paths that did not reach the native commit.
+                if let walletPtr = walletPointer {
+                    startBackgroundRefresh(walletPointer: walletPtr)
+                }
+            }
+
+            do {
+                return try _commit(id: prepared.id, oneStep: true, beforeCommit: beforeCommit)
+            } catch let error as PreparedSendError {
+                // A node that refused the transaction: as before, not reported as "not sent".
+                // The other cases are not reachable for a transaction built a moment ago on this
+                // queue, and the cautious answer is right for them as well.
+                logger?.info("Send: not accepted (\(error))")
+                throw MoneroCoreError.transactionCommitFailed(Self.maybeSentMessage)
+            }
+        }
+    }
+
+    // Must run on walletQueue.
+    private func _prepare(to address: String, amount: SendAmount, priority: SendPriority, memo: String?, selectedKeyImages: [String]?) throws -> PreparedSend {
         guard let walletPtr = walletPointer else {
             throw MoneroCoreError.walletNotInitialized
         }
 
-        // 0 means "send everything" for the bridge; resolvedValue() returns it only for .all.
-        var nativeAmount = try amount.resolvedValue()
+        // One prepared transaction at a time: two of them could spend the same outputs.
+        end(preparedSends.supersede())
 
         // One account for the whole send, even when the active account is switched meanwhile.
         let account = account
 
-        // The candidate set before the send, so the post-commit diff below can show which
-        // outputs wallet2 actually consumed.
-        let outputsBefore = try fetchOutputs(walletPointer: walletPtr, account: account, includeSpent: false).map(\.output)
-        logOutputs("UTXOs available before send", outputsBefore)
-
+        var selectedSum: UInt64?
         var preferredInputs = ""
 
+        // The outputs are read only for a selection: the read takes the wallet2 mutex and walks
+        // every output of the wallet.
         if let selectedKeyImages {
             // An explicitly empty selection must fail, not silently fall back to letting
             // the wallet pick whatever inputs it likes.
@@ -873,95 +991,321 @@ class MoneroCore {
                 throw MoneroCoreError.invalidSelectedInputs("No outputs selected")
             }
 
-            let selectedSum = try validateSelection(keyImages: selectedKeyImages, among: outputsBefore, amount: amount)
+            let outputs = try fetchOutputs(walletPointer: walletPtr, account: account, includeSpent: false).map(\.output)
+            logOutputs("UTXOs available before send", outputs)
 
-            let selected = outputsBefore.filter { selectedKeyImages.contains($0.keyImage) }
-            logOutputs("UTXOs selected for send", selected)
-
-            // Spending the exact sum of the selection is a sweep of those outputs: the fee
-            // must come out of the amount, which only create_transactions_all supports.
-            if let selectedSum, nativeAmount == selectedSum {
-                nativeAmount = 0
-            }
+            selectedSum = try validateSelection(keyImages: selectedKeyImages, among: outputs, amount: amount)
+            logOutputs("UTXOs selected for send", outputs.filter { selectedKeyImages.contains($0.keyImage) })
 
             preferredInputs = selectedKeyImages.joined(separator: ",")
         }
 
-        let pendingTxPtr = try nativeCall {
-            MONERO_Wallet_createTransaction(walletPtr, address, "", nativeAmount, 0, Int32(priority.rawValue), account, preferredInputs, ",")
+        let plan = try SendPlan.resolve(amount: amount, selectedSum: selectedSum)
+
+        let buildStart = PreparedSendFreshness.now()
+        let txPtr = try build(walletPointer: walletPtr, address: address, nativeAmount: plan.nativeAmount, priority: priority, account: account, preferredInputs: preferredInputs)
+
+        let built: BuiltTransaction
+        let prepared: PreparedSend
+        do {
+            guard let txIds = try nativeString({ MONERO_PendingTransaction_txid(txPtr, "|") }), !txIds.isEmpty else {
+                throw MoneroCoreError.transactionSendFailed("Failed to get transaction ID from pending transaction")
+            }
+            let txKeys = try nativeString { MONERO_PendingTransaction_txKey(txPtr, "|") } ?? ""
+            let txHashes = txIds.split(separator: "|").map { String($0) }
+            let transactionCount = try max(txHashes.count, Int(clamping: nativeCall { MONERO_PendingTransaction_txCount(txPtr) }))
+
+            built = try BuiltTransaction(
+                pointer: txPtr,
+                walletPointer: walletPtr,
+                account: account,
+                result: SendResult(txHashes: txHashes, txKeys: txKeys.split(separator: "|").map { String($0) }, recipientAddress: address),
+                memo: memo,
+                transactionCount: transactionCount,
+                snapshot: freshnessSnapshot(walletPointer: walletPtr, account: account)
+            )
+            prepared = try PreparedSend(
+                id: UUID(),
+                amount: nativeCall { MONERO_PendingTransaction_amount(txPtr) },
+                fee: nativeCall { MONERO_PendingTransaction_fee(txPtr) },
+                transactionCount: transactionCount,
+                txHashes: txHashes,
+                isSweep: plan.isSweep
+            )
+        } catch {
+            dispose(transaction: txPtr, walletPointer: walletPtr)
+            throw error
         }
 
-        guard let txPtr = pendingTxPtr else {
-            throw MoneroCoreError.transactionSendFailed("The transaction could not be created")
+        // Nothing is prepared at this point (superseded above), so nothing is returned to free.
+        end(preparedSends.put(id: prepared.id, payload: built))
+
+        logger?.info("Send timing: build \(elapsedMilliseconds(since: buildStart)) ms, transactions: \(prepared.transactionCount)")
+
+        return prepared
+    }
+
+    /// Returns a built transaction with status OK; every other one is freed here.
+    /// A node that stopped answering is noticed only here, by the first request of the build.
+    /// One reconnect (`reconnect`) and one more build, as monero-kit-android does.
+    private func build(walletPointer walletPtr: UnsafeMutableRawPointer, address: String, nativeAmount: UInt64, priority: SendPriority, account: UInt32, preferredInputs: String) throws -> UnsafeMutableRawPointer {
+        var reconnected = false
+
+        while true {
+            let pendingTxPtr = try nativeCall {
+                MONERO_Wallet_createTransaction(walletPtr, address, "", nativeAmount, 0, Int32(priority.rawValue), account, preferredInputs, ",")
+            }
+            guard let txPtr = pendingTxPtr else {
+                throw MoneroCoreError.transactionSendFailed("The transaction could not be created")
+            }
+
+            let failure: String?
+            do {
+                let status = try nativeCall { MONERO_PendingTransaction_status(txPtr) }
+                failure = try status == 0 ? nil : (nativeString { MONERO_PendingTransaction_errorString(txPtr) } ?? "")
+            } catch {
+                dispose(transaction: txPtr, walletPointer: walletPtr)
+                throw error
+            }
+
+            guard let failure else {
+                return txPtr
+            }
+            dispose(transaction: txPtr, walletPointer: walletPtr)
+
+            guard DaemonError.matches(failure) else {
+                // Only the balance is taken from the native message.
+                throw MoneroCoreError.match(failure) ?? MoneroCoreError.transactionSendFailed("The transaction could not be created")
+            }
+            guard !reconnected else {
+                throw MoneroCoreError.transactionSendFailed("The node is not responding")
+            }
+            reconnected = true
+
+            logger?.warning("Send: the node did not answer, reconnecting and building again")
+            guard try reconnect(walletPointer: walletPtr, beforeBroadcast: false) else {
+                throw MoneroCoreError.transactionSendFailed("The node is unreachable")
+            }
+        }
+    }
+
+    // Must run on walletQueue. `oneStep`: called by `send` right after the build.
+    private func _commit(id: UUID, oneStep: Bool, beforeCommit: (SendResult) -> Void) throws -> [String] {
+        let built: BuiltTransaction
+        let isRetry: Bool
+        switch try preparedSends.startCommit(id: id) {
+        case let .alreadySent(txHashes):
+            // A second commit of a transaction that went out (a double slide): the same answer.
+            return txHashes
+        case let .broadcast(payload, retry):
+            built = payload
+            isRetry = retry
         }
 
-        // On every path below, sent or not: wallet2 keeps the object until it is disposed.
-        defer {
-            attempt("disposeTransaction") {
-                try nativeCall { MONERO_Wallet_disposeTransaction(walletPtr, txPtr) }
+        guard let walletPtr = walletPointer, walletPtr == built.walletPointer else {
+            // Not reachable: closing the wallet empties the slot first (stopCore). The native
+            // object belongs to a closed wallet and is not touched.
+            _ = preparedSends.finishNotSent(id: id, reason: .outcomeUnknown)
+            throw PreparedSendError.outcomeUnknown
+        }
+
+        // A snapshot that cannot be read does not stop the send: the node has the last word.
+        var current: PreparedSendFreshness.Snapshot?
+        attempt("freshnessSnapshot") {
+            current = try freshnessSnapshot(walletPointer: walletPtr, account: built.account)
+        }
+        let age = current.map { $0.time - built.snapshot.time }
+        let plan = CommitPlan.make(oneStep: oneStep, isRetry: isRetry, age: age)
+
+        if let age {
+            logger?.info("Send timing: prepared transaction age \(Int(max(0, age * 1000).rounded())) ms\(isRetry ? ", retry" : "")")
+        }
+
+        if plan.checkFreshness, let current, let reason = PreparedSendFreshness.staleReason(prepared: built.snapshot, current: current) {
+            end(preparedSends.finishNotSent(id: id, reason: reason))
+            logger?.info("Send: the prepared transaction is stale (\(reason)), nothing sent")
+            throw reason
+        }
+
+        // The earlier, unclear commit did send it, and the wallet has it by now: broadcasting it
+        // again would add a second, pending entry for a transaction that is already mined.
+        if plan.checkAlreadyKnown, walletKnows(txHashes: built.result.txHashes, walletPointer: walletPtr) {
+            logger?.info("Send: the wallet already has the transaction, not broadcast again")
+            return finishSent(built, id: id, walletPointer: walletPtr)
+        }
+
+        if plan.reconnectFirst {
+            var connected = false
+            attempt("reconnect") { connected = try reconnect(walletPointer: walletPtr, beforeBroadcast: true) }
+            guard connected else {
+                // The prepared transaction stays: the same one can be committed again.
+                logger?.info("Send: the node is unreachable, nothing broadcast")
+                throw CommitPlan.reconnectFailure(isRetry: isRetry)
             }
         }
 
-        let status = try nativeCall { MONERO_PendingTransaction_status(txPtr) }
-        guard status == 0 else {
-            let error = try nativeString { MONERO_PendingTransaction_errorString(txPtr) } ?? ""
-            // Only the balance is taken from the native message.
-            throw MoneroCoreError.match(error) ?? MoneroCoreError.transactionSendFailed("The transaction could not be created")
+        beforeCommit(built.result)
+
+        var result = broadcast(built)
+
+        // Sending the same transaction again cannot pay twice, and the node takes one it already
+        // has. So an unclear outcome (most often a socket that died since the last request) is
+        // settled by one more try on a new connection.
+        if result.canRetry {
+            var connected = false
+            attempt("reconnect") { connected = try reconnect(walletPointer: walletPtr, beforeBroadcast: true) }
+            if connected {
+                logger?.info("Send: unclear outcome, broadcasting the same transaction again")
+                result = broadcast(built)
+            }
         }
 
-        guard let txIds = try nativeString({ MONERO_PendingTransaction_txid(txPtr, "|") }), !txIds.isEmpty else {
-            throw MoneroCoreError.transactionSendFailed("Failed to get transaction ID from pending transaction")
-        }
-        let txKeys = try nativeString { MONERO_PendingTransaction_txKey(txPtr, "|") } ?? ""
-
-        let txIdArray = txIds.split(separator: "|").map { String($0) }
-        let txKeyArray = txKeys.split(separator: "|").map { String($0) }
-        let sendResult = SendResult(txHashes: txIdArray, txKeys: txKeyArray, recipientAddress: address)
-
-        beforeCommit(sendResult)
-
-        // A failed commit is not a plain failure: an exception may come after the relay, and a
-        // send split into several transactions may have relayed some of them before failing.
-        // The refresh shows whatever was sent.
-        let committed: Bool
-        do {
-            committed = try nativeCall { MONERO_PendingTransaction_commit(txPtr, "", false) }
-        } catch {
-            logger?.nativeError(error, context: "commit")
-            committed = false
+        // A part of it may be out: stored now, ahead of the refresh that shows whatever was sent.
+        if result != .sent, result.storesWallet {
+            storeAfterCommit()
         }
 
-        guard committed else {
+        switch result {
+        case .sent:
+            return finishSent(built, id: id, walletPointer: walletPtr)
+
+        case .inputsSpent:
+            end(preparedSends.finishNotSent(id: id, reason: .inputsAlreadySpent))
+            // Shows the transaction that spent them, if the wallet can see it.
+            refresh()
+            throw PreparedSendError.inputsAlreadySpent
+
+        case .rejected:
+            end(preparedSends.finishNotSent(id: id, reason: .rejectedByNode))
+            refresh()
+            throw PreparedSendError.rejectedByNode
+
+        case .unclear:
+            preparedSends.markUnclear(id: id)
+            if oneStep {
+                // `send` gives the caller no handle to commit again.
+                end(preparedSends.finishNotSent(id: id, reason: .outcomeUnknown))
+            }
             refresh()
             throw MoneroCoreError.transactionCommitFailed(Self.maybeSentMessage)
         }
+    }
 
-        // The transaction is sent: nothing below may throw.
+    /// One native commit. Never throws: a native exception may come after the relay.
+    private func broadcast(_ built: BuiltTransaction) -> CommitResult {
+        let commitStart = PreparedSendFreshness.now()
+        var result = CommitResult.unclear
 
-        if let memo {
-            for txId in txIdArray {
+        do {
+            let committed = try nativeCall { MONERO_PendingTransaction_commit(built.pointer, "", false) }
+            let remaining = try Int(clamping: nativeCall { MONERO_PendingTransaction_txCount(built.pointer) })
+            let errorText = try committed ? "" : (nativeString { MONERO_PendingTransaction_errorString(built.pointer) } ?? "")
+            result = CommitResult.classify(commitReturned: committed, errorText: errorText, remaining: remaining, total: built.transactionCount)
+        } catch {
+            logger?.nativeError(error, context: "commit")
+        }
+
+        // The native commit turns the refresh on when it returns; a native exception skips that.
+        startBackgroundRefresh(walletPointer: built.walletPointer)
+
+        logger?.info("Send timing: commit \(elapsedMilliseconds(since: commitStart)) ms, \(result)")
+        return result
+    }
+
+    /// The transaction is sent: nothing here may throw. Must run on walletQueue.
+    private func finishSent(_ built: BuiltTransaction, id: UUID, walletPointer walletPtr: UnsafeMutableRawPointer) -> [String] {
+        let txHashes = built.result.txHashes
+        end(preparedSends.finishSent(id: id, txHashes: txHashes))
+
+        if let memo = built.memo {
+            for txId in txHashes {
                 attempt("setUserNote") {
                     _ = try nativeCall { MONERO_Wallet_setUserNote(walletPtr, txId, memo) }
                 }
             }
         }
 
-        // Which outputs the committed transaction actually consumed: candidates from before
-        // the send that wallet2 now marks as spent.
-        attempt("outputsAfterSend") {
-            let candidateKeyImages = Set(outputsBefore.map(\.keyImage))
-            let spentNow = try fetchOutputs(walletPointer: walletPtr, account: account, includeSpent: true)
-                .filter { $0.spent && candidateKeyImages.contains($0.output.keyImage) }
-                .map(\.output)
-            logOutputs("UTXOs spent by this transaction", spentNow)
-        }
-
         startServicesIfAllowed(walletPointer: walletPtr, withListener: false)
 
-        // Refresh to update balance and transactions; refresh() dispatches onto walletQueue itself
+        // The wallet file first, then balance and transactions. Both are queued, so the caller
+        // has the result of the send before the wallet is stored.
+        storeAfterCommit()
         refresh()
 
-        return sendResult
+        return txHashes
+    }
+
+    /// Stores the wallet file in its own block on walletQueue. Unlike a refresh it does not let
+    /// a waiting send go first: until it has run, the wallet file has no record of the spend.
+    private func storeAfterCommit() {
+        walletQueue.async { [weak self] in
+            guard let self, let walletPtr = walletPointer else { return }
+
+            let storeStart = PreparedSendFreshness.now()
+            storeWallet(walletPointer: walletPtr)
+            logger?.info("Send timing: store after commit \(elapsedMilliseconds(since: storeStart)) ms")
+        }
+    }
+
+    /// True when the wallet's history has every one of the transactions, none of them failed.
+    /// False when that cannot be read. Must run on walletQueue.
+    private func walletKnows(txHashes: [String], walletPointer: UnsafeMutableRawPointer) -> Bool {
+        guard !txHashes.isEmpty else { return false }
+
+        var known = false
+        attempt("walletKnows") {
+            guard let historyPtr = try nativeCall({ MONERO_Wallet_history(walletPointer) }) else { return }
+            try nativeCall { MONERO_TransactionHistory_refresh(historyPtr) }
+
+            for txHash in txHashes {
+                guard let txInfoPtr = try nativeCall({ MONERO_TransactionHistory_transactionById(historyPtr, txHash) }),
+                      try !nativeCall({ MONERO_TransactionInfo_isFailed(txInfoPtr) })
+                else { return }
+            }
+            known = true
+        }
+        return known
+    }
+
+    /// Frees a prepared transaction that the slot has ended. Must run on walletQueue.
+    private func end(_ built: BuiltTransaction?) {
+        guard let built else { return }
+        dispose(transaction: built.pointer, walletPointer: built.walletPointer)
+    }
+
+    /// Closes the connection to the node and opens a new one. False when the node cannot be
+    /// reached. epee does not mark a socket closed when the server closes it, so the connection
+    /// check alone would go on using a dead one; setting the proxy the wallet was opened with is
+    /// the one exposed call that disconnects the HTTP client, and the check then connects again
+    /// and drops the request caches (as monero-kit-android does).
+    ///
+    /// The background refresh is off while the client is disconnected. It is turned on again on
+    /// every way out, a thrown native exception included, except when the node was reached and
+    /// `beforeBroadcast` is set: the broadcast follows at once, would wait for the request of a
+    /// refresh started here, and turns the refresh on itself (`broadcast`).
+    private func reconnect(walletPointer walletPtr: UnsafeMutableRawPointer, beforeBroadcast: Bool) throws -> Bool {
+        let reconnectStart = PreparedSendFreshness.now()
+        var connected = false
+
+        try nativeCall { MONERO_Wallet_pauseRefresh(walletPtr) }
+        defer {
+            if !(connected && beforeBroadcast) {
+                startBackgroundRefresh(walletPointer: walletPtr)
+            }
+        }
+
+        _ = try nativeCall { MONERO_Wallet_setProxy(walletPtr, Self.daemonProxy) }
+        connected = try nativeCall { MONERO_Wallet_connected(walletPtr) } == WalletConnectionStatus_Connected
+
+        logger?.info("Send timing: reconnect \(elapsedMilliseconds(since: reconnectStart)) ms, \(connected ? "connected" : "not connected")")
+        return connected
+    }
+
+    // Does nothing when the refresh is on.
+    private func startBackgroundRefresh(walletPointer walletPtr: UnsafeMutableRawPointer) {
+        attempt("startRefresh") {
+            try nativeCall { MONERO_Wallet_startRefresh(walletPtr) }
+        }
     }
 
     static let maybeSentMessage = "The transaction may have been sent. Check the transaction list before sending again."
